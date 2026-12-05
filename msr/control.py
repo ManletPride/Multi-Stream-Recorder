@@ -639,8 +639,10 @@ class HeadlessApp(AppAdapter):
     def start_presence(self, poller_factory=None):
         """The GUI's slow live/offline poll of DISABLED channels, headless too."""
         from msr.presence import PresencePoller
-        factory = poller_factory or PresencePoller
-        self._poller = factory(self.presence, self.records)
+        if poller_factory is not None:
+            self._poller = poller_factory(self.presence, self.records)
+        else:
+            self._poller = PresencePoller(self.presence, self.records, data_dir=self.data_dir)
         self._poller.start()
         return self._poller
 
@@ -886,11 +888,16 @@ class StatusWriter(threading.Thread):
     def _payload_signature(data):
         """Canonical JSON without volatile wall-clock timestamps so unchanged idle ticks skip disk writes."""
         stripped = dict(data)
+        stripped.pop("updated_at", None)
         stripped.pop("written_at", None)
         if isinstance(stripped.get("app"), dict):
             app = dict(stripped["app"])
             app.pop("uptime_seconds", None)
             stripped["app"] = app
+        if isinstance(stripped.get("health"), dict):
+            health = dict(stripped["health"])
+            health.pop("checked_at", None)
+            stripped["health"] = health
         return json.dumps(stripped, sort_keys=True, separators=(",", ":"))
 
     def write_once(self, running=True, force=True):

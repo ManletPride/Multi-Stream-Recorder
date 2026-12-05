@@ -1149,7 +1149,10 @@ class KickPushListener:
         self.logger.info(
             f"Kick push: {slug} went LIVE ({ev.get('title')!r}) — waking worker")
         if self.recorder is not None:
-            self.recorder.check_now(slug)
+            try:
+                self.recorder.check_now(slug, from_push=True)
+            except TypeError:
+                self.recorder.check_now(slug)
 
     # ── subscription helpers ──
 
@@ -1284,6 +1287,8 @@ class StreamRecorder:
     _storage_next_check = 0.0
     _fallback_next_scan = 0.0
     _fallback_thread = None
+    _pending_purge_next = None
+    _purge_thread = None
     # GUI log forwarding. Headless leaves both None; a bare test instance too.
     log_sink = None
     log_queue = None
@@ -1319,6 +1324,8 @@ class StreamRecorder:
         self.fallback_root = storage.fallback_root(config.get('Paths', 'fallback_dir', fallback=''), self.root_path)
         self.fallback_recorded_base = (reuse_dir(self.fallback_root, "Recorded")
                                        if self.fallback_root else None)
+        self._pending_purge_next = time.monotonic() + self.PENDING_PURGE_SECONDS
+        self._purge_thread = None
 
         self.manager = mp.Manager()
         self.status_queue = self.manager.Queue()
@@ -1433,13 +1440,13 @@ class StreamRecorder:
             self.wake_events[channel_name] = ev
         return ev
 
-    def check_now(self, channel_name):
+    def check_now(self, channel_name, *, from_push=False):
         """Wake a single channel (live worker or idle poller) so it checks immediately."""
         if not self.is_running or channel_name in self.stopped_channels:
             return
         woke = False
         poller = getattr(self, "poller", None)
-        if poller is not None and poller.wake_channel(channel_name, manual=True):
+        if poller is not None and poller.wake_channel(channel_name, manual=True, from_push=from_push):
             woke = True
         ev = self.wake_events.get(channel_name)
         if ev is not None:
@@ -1940,6 +1947,38 @@ class StreamRecorder:
 
     STORAGE_CHECK_SECONDS = 10
     FALLBACK_SCAN_SECONDS = 300
+    PENDING_PURGE_SECONDS = 86400
+
+    def _purge_tick(self, now=None):
+        """Periodically purge aged PendingDeletion files during multi-day runs."""
+        now = time.monotonic() if now is None else now
+        if self._pending_purge_next is None:
+            self._pending_purge_next = now + self.PENDING_PURGE_SECONDS
+            return False
+        if now < self._pending_purge_next:
+            return False
+        self._pending_purge_next = now + self.PENDING_PURGE_SECONDS
+        cfg = getattr(self, "config", None)
+        root_path = getattr(self, "root_path", None)
+        if cfg is None or not root_path:
+            return False
+        max_age = cfg.getint('Cleanup', 'auto_purge_days', fallback=7)
+        if max_age <= 0:
+            return False
+        thread = self._purge_thread
+        if thread is not None and thread.is_alive():
+            return False
+
+        def _run_purge():
+            try:
+                purge_old_pending_files(root_path, max_age, logging.getLogger())
+            except Exception as e:
+                logging.warning(f"PendingDeletion periodic purge failed: {e}")
+
+        self._purge_thread = threading.Thread(
+            target=_run_purge, daemon=True, name="PendingPurge")
+        self._purge_thread.start()
+        return True
 
     def _orphan_roots(self):
         """The folders whose leftover workers are ours to kill: the main one and the fallback."""
@@ -2200,6 +2239,10 @@ class StreamRecorder:
             self._storage_tick()
         except Exception as e:
             self._log_tick_problem("recordings folder check", e, now)
+        try:
+            self._purge_tick(now)
+        except Exception as e:
+            self._log_tick_problem("PendingDeletion purge", e, now)
         try:
             channels = list(self.processes.keys())
         except Exception as e:  # pragma: no cover - dict(copy) cannot realistically fail

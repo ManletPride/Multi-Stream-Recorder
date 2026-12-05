@@ -420,7 +420,14 @@ def main_gui(config):
         return [ch["name"] for ch in channels if ch.get("enabled", True)]
 
     presence_store = PresenceStore()
-    presence_poller = PresencePoller(presence_store, lambda: [dict(c) for c in list(channels)])
+    _presence_data_dir = (
+        os.path.dirname(os.path.abspath(config.config_file))
+        if getattr(config, "config_file", None) else os.getcwd()
+    )
+    presence_poller = PresencePoller(
+        presence_store, lambda: [dict(c) for c in list(channels)],
+        data_dir=_presence_data_dir,
+    )
     presence_poller.start()
 
     # ── Cross-panel navigation sync ──
@@ -1444,6 +1451,21 @@ def main_gui(config):
             _notif_throttle.reset()
             if notifications_enabled:
                 send_notification("Recording Stopped", "All recordings have been stopped.")
+
+            def _shutdown_manager(old_rec):
+                try:
+                    old_rec.wait_for_cleanup()
+                except Exception:
+                    pass
+                try:
+                    old_rec.manager.shutdown()
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=_shutdown_manager, args=(rec,),
+                daemon=True, name="session-manager-cleanup",
+            ).start()
 
         def _bg():
             try:

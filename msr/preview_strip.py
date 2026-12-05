@@ -6,10 +6,10 @@ theme-aware widget controller with zero ``NameError`` guards.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import tempfile
-import threading
 import tkinter as tk
 from tkinter import ttk
 
@@ -61,6 +61,8 @@ class PreviewStrip:
         self._pstate = _preview_state.PreviewState()
         self._after_id = None
         self._kick_queued = False
+        self._executor: ThreadPoolExecutor | None = None
+        self._destroyed = False
 
         self.wrap = tk.Frame(parent)
         self.wrap.pack(fill=tk.X, padx=10, pady=(0, 6))
@@ -113,6 +115,19 @@ class PreviewStrip:
             lambda _e=None: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
         )
         self.wrap.bind("<Map>", self.kick, add="+")
+        self.wrap.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self.wrap:
+            return
+        self._destroyed = True
+        ex = self._executor
+        self._executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
     # ── Theming & selection ─────────────────────────────────────────────────
 
@@ -468,7 +483,15 @@ class PreviewStrip:
             except Exception:
                 self._busy = False
 
-        threading.Thread(target=_work, daemon=True, name="preview-grab").start()
+        if self._destroyed:
+            self._busy = False
+            return
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preview-grab")
+        try:
+            self._executor.submit(_work)
+        except RuntimeError:
+            self._busy = False
 
     def kick(self, _event=None) -> None:
         """Grab now (strip just became visible) instead of waiting for the next timer."""

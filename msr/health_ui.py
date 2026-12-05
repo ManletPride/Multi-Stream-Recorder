@@ -7,9 +7,9 @@ problem is logged once, and once more when it clears.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import queue
-import threading
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -54,6 +54,7 @@ class HealthController:
         self._next = None
         self._dialog = None
         self._stopped = False
+        self._executor: ThreadPoolExecutor | None = None
         self.label = ttk.Label(parent, text="\u25cf Health: checking soon", style="Muted.TLabel", cursor="hand2")
         self.label.bind("<Button-1>", lambda _e: self.show_details())
         if tooltip is not None:
@@ -76,6 +77,13 @@ class HealthController:
         self._ids.clear()
         self._next = None
         self._stopped = True
+        ex = self._executor
+        self._executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
     # -- work (background thread)
     def _work(self, startup: bool) -> None:
@@ -106,11 +114,16 @@ class HealthController:
             pass
 
     def run(self, startup: bool = False) -> None:
-        if self._busy:
+        if self._busy or self._stopped:
             return
         self._busy = True
         self._arm_drain()
-        threading.Thread(target=self._work, args=(startup,), daemon=True, name="msr-health").start()
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="msr-health")
+        try:
+            self._executor.submit(self._work, startup)
+        except RuntimeError:
+            self._busy = False
 
     def check_now(self) -> None:
         self.run(startup=True)

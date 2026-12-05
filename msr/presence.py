@@ -17,12 +17,32 @@ Nothing in this module starts, stops, or wakes a recording.
 
 import logging
 import random
+import sys
 import threading
 import time
 
 PRESENCE_POLL_SECONDS = 600       # each disabled channel ~every 10 min
 PRESENCE_FIRST_DELAY = 20         # let the GUI settle before the first poll
 PUSH_PRESENCE_FRESH_SECONDS = 180  # push "live" trusted this long for enabled rows
+
+_kick_tls = threading.local()
+
+
+def trim_malloc_heap() -> bool:
+    """Release freed glibc malloc arena pages back to the OS on Linux.
+
+    Long-running multi-threaded Python processes on Linux can accumulate
+    hundreds of MiB across per-thread glibc malloc arenas; ``malloc_trim(0)``
+    returns unused pages without affecting live allocations.
+    """
+    if sys.platform != "linux":
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        return bool(libc.malloc_trim(0))
+    except Exception:
+        return False
 
 
 def _now():
@@ -112,19 +132,43 @@ def kick_slug_candidates(slug):
     return out
 
 
+def close_kick_session():
+    """Close and clear the calling thread's reusable curl_cffi Kick session."""
+    sess = getattr(_kick_tls, "session", None)
+    _kick_tls.session = None
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def _get_kick_session():
+    """Return a per-thread persistent curl_cffi Session to avoid recreating
+    libcurl/BoringSSL contexts on every Kick poll."""
+    sess = getattr(_kick_tls, "session", None)
+    if sess is not None:
+        return sess
+    from curl_cffi import requests as curl_requests
+    sess = curl_requests.Session(impersonate="chrome")
+    _kick_tls.session = sess
+    return sess
+
+
 def fetch_kick_channel(slug, timeout=15):
     """Return the parsed channel JSON or None (quiet). Needs curl_cffi."""
     from msr.deps import HAS_CURL_CFFI
     if not HAS_CURL_CFFI:
         return None
-    from curl_cffi import requests as curl_requests
     for cand in kick_slug_candidates(slug):
         try:
-            r = curl_requests.get(f"https://kick.com/api/v2/channels/{cand}",
-                                  impersonate="chrome", timeout=timeout)
+            sess = _get_kick_session()
+            r = sess.get(f"https://kick.com/api/v2/channels/{cand}",
+                         timeout=timeout)
             if r.status_code == 200:
                 return r.json()
         except Exception:
+            close_kick_session()
             continue
     return None
 
@@ -187,14 +231,73 @@ class PresencePoller:
     keeps its last value)."""
 
     def __init__(self, store, get_channels, pollers=None, interval=PRESENCE_POLL_SECONDS,
-                 first_delay=PRESENCE_FIRST_DELAY):
+                 first_delay=PRESENCE_FIRST_DELAY, data_dir=None, helix_streams=None):
         self.store = store
         self.get_channels = get_channels
+        self._custom_pollers = pollers is not None
         self.pollers = DEFAULT_POLLERS if pollers is None else pollers
         self.interval = interval
         self.first_delay = first_delay
+        self.data_dir = data_dir
+        self._helix_streams = helix_streams
+        self._token_store = None
         self._stop = threading.Event()
         self._thread = None
+
+    def _poll_twitch_batch(self, twitch_keys):
+        """Batch-poll disabled Twitch channels via Helix when signed in.
+
+        Returns the list of keys handled via Helix, or ``None`` to fall back to
+        per-channel ``streamlink`` checks.
+        """
+        if not twitch_keys or (self._custom_pollers and self._helix_streams is None):
+            return None
+        if not self.data_dir and self._helix_streams is None and self._token_store is None:
+            return None
+        from msr import twitch_eventsub as _tw
+        if self._token_store is None:
+            self._token_store = _tw.TokenStore(self.data_dir)
+        try:
+            tok = self._token_store.get_fresh()
+        except Exception:
+            return None
+        if not tok:
+            return None
+        helix_fn = self._helix_streams or _tw.get_live_streams
+        logins = [split_key(k)[1].lower() for k in twitch_keys]
+        try:
+            live_map = helix_fn(tok, logins)
+        except _tw.TwitchAuthError:
+            try:
+                tok2 = self._token_store.get_fresh(force=True, used=tok.get("refresh_token"))
+            except Exception:
+                return None
+            if not tok2:
+                return None
+            try:
+                live_map = helix_fn(tok2, logins)
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if live_map is None:
+            return None
+        handled = []
+        for key in twitch_keys:
+            if self._stop.is_set():
+                break
+            login = split_key(key)[1].lower()
+            entry = live_map.get(login)
+            if entry is not None:
+                self.store.update(
+                    key, True,
+                    entry.get("viewer_count"), entry.get("started_at"),
+                    source="poll",
+                )
+            else:
+                self.store.update(key, False, None, None, source="poll")
+            handled.append(key)
+        return handled
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -228,9 +331,16 @@ class PresencePoller:
             targets = presence_poll_targets(list(self.get_channels()), self.pollers)
         except Exception:
             return []
+        done = []
+        twitch_targets = [k for k in targets if split_key(k)[0] == "twitch"]
+        if twitch_targets:
+            batched = self._poll_twitch_batch(twitch_targets)
+            if batched is not None:
+                done.extend(batched)
+                batched_set = set(batched)
+                targets = [k for k in targets if k not in batched_set]
         random.shuffle(targets)
         gap = self.interval / max(len(targets), 1)
-        done = []
         for i, key in enumerate(targets):
             if self._stop.is_set():
                 break
@@ -247,14 +357,18 @@ class PresencePoller:
         return done
 
     def _run(self):
-        if self._stop.wait(self.first_delay):
-            return
-        while not self._stop.is_set():
-            started = time.monotonic()
-            self.poll_round(sleep=lambda s: self._stop.wait(s))
-            rest = self.interval - (time.monotonic() - started)
-            if self._stop.wait(max(30.0, rest)):
+        try:
+            if self._stop.wait(self.first_delay):
                 return
+            while not self._stop.is_set():
+                started = time.monotonic()
+                self.poll_round(sleep=lambda s: self._stop.wait(s))
+                trim_malloc_heap()
+                rest = self.interval - (time.monotonic() - started)
+                if self._stop.wait(max(30.0, rest)):
+                    return
+        finally:
+            close_kick_session()
 
 
 def combined_state(status_state, presence, enabled, now=None,

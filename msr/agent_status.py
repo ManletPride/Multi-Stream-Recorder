@@ -203,7 +203,11 @@ class Tracker:
         for key, p in (snapshot or {}).items():
             live = bool((p or {}).get("live"))
             if live:
-                self.info(key)["last_live"] = self.clock()
+                info = self.info(key)
+                seen_at = (p or {}).get("updated") or self.clock()
+                prev = info.get("last_live")
+                if prev is None or seen_at > prev:
+                    info["last_live"] = seen_at
             self._set_live(key, live, "presence")
 
     def _set_live(self, key, live, source):

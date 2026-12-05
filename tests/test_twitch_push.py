@@ -241,10 +241,14 @@ class TestListener(unittest.TestCase):
         self.welcome(lst)
         ws = FakeWs()
         lst._on_message(ws, RECONNECT)
-        self.assertTrue(ws.closed)
+        # Per Twitch EventSub WebSocket spec, the old socket must remain open
+        # until the replacement socket receives session_welcome (closing early
+        # causes Twitch to reject the handoff with close code 4007).
+        self.assertFalse(ws.closed)
         self.assertEqual(lst._reconnect_url, "wss://eventsub.wss.twitch.tv?x=1")
         n = len(api.created)
         lst._on_message(FakeWs(), WELCOME.replace("session_welcome-1", "w2"))
+        self.assertTrue(ws.closed)
         self.assertEqual(len(api.created), n)  # no resubscribe on the moved session
         self.assertEqual(lst.covered(), {"bob"})
 

@@ -53,6 +53,11 @@ from msr.util import (
 
 # Floor applied to offline fallback polls when Kick/Twitch WebSocket push is active.
 PUSH_POLL_FLOOR_S = 600.0
+# Short follow-up retry delays (seconds) when a push go-live event wakes a channel
+# whose API/CDN still reports offline due to eventual-consistency lag (e.g. Twitch
+# Helix or Kick /api/v2/channels caching). Prevents falling straight back to the
+# 10-minute push floor and missing the first 8-12 minutes of a broadcast.
+PUSH_RETRY_DELAYS = (15.0, 30.0, 60.0)
 # Upper bound on startup stagger across all non-batched channels.
 MAX_STARTUP_STAGGER_S = 8.0
 STARTUP_STEP_S = 0.35
@@ -124,6 +129,7 @@ class _ChannelSlot:
         "key", "platform", "username", "url",
         "next_due", "error_sleep", "consecutive_errors",
         "in_flight", "paused", "manual", "last_status",
+        "push_retries",
     )
 
     def __init__(self, key: str, platform: str, username: str, url: str, next_due: float, poll_base: float):
@@ -138,6 +144,7 @@ class _ChannelSlot:
         self.paused = False
         self.manual = False
         self.last_status = None
+        self.push_retries: list[float] = []
 
 
 class PollCoordinator:
@@ -340,6 +347,7 @@ class PollCoordinator:
                 slot.paused = False
                 slot.consecutive_errors = 0
                 slot.error_sleep = poll_base
+                slot.push_retries.clear()
                 if immediate:
                     slot.next_due = now
         self._wake.set()
@@ -352,6 +360,7 @@ class PollCoordinator:
             if slot is not None:
                 slot.paused = True
                 slot.manual = False
+                slot.push_retries.clear()
 
     def resume_channel(self, channel_key: str, *, delay: float | None = None) -> None:
         """Resume idle polling after a live worker exited cleanly."""
@@ -365,6 +374,7 @@ class PollCoordinator:
             slot.in_flight = False
             slot.consecutive_errors = 0
             slot.error_sleep = poll_base
+            slot.push_retries.clear()
             if delay is None:
                 push = self._push_active(slot)
                 eff = max(poll_base, PUSH_POLL_FLOOR_S) if push else poll_base
@@ -393,8 +403,13 @@ class PollCoordinator:
         with self._lock:
             return [k for k, s in self._slots.items() if not s.paused]
 
-    def wake_channel(self, channel_key: str, *, manual: bool = False) -> bool:
-        """Schedule *channel_key* for immediate checking if it is currently idle here."""
+    def wake_channel(self, channel_key: str, *, manual: bool = False, from_push: bool = False) -> bool:
+        """Schedule *channel_key* for immediate checking if it is currently idle here.
+
+        When *from_push* is True, also arm short follow-up retries so an API/CDN lag
+        returning offline right after a go-live push event does not fall back to the
+        10-minute push floor.
+        """
         now = self._clock()
         with self._lock:
             slot = self._slots.get(channel_key)
@@ -403,6 +418,8 @@ class PollCoordinator:
             slot.next_due = now
             if manual:
                 slot.manual = True
+            if from_push:
+                slot.push_retries = list(PUSH_RETRY_DELAYS)
         self._wake.set()
         return True
 
@@ -693,7 +710,10 @@ class PollCoordinator:
                     max(slot.error_sleep, poll_base) * (1 if slot.consecutive_errors == 1 else 2),
                     self._error_backoff_max(),
                 )
-                wait = jittered_sleep(slot.error_sleep, jitter)
+                if slot.push_retries:
+                    wait = slot.push_retries.pop(0)
+                else:
+                    wait = jittered_sleep(slot.error_sleep, jitter)
                 slot.next_due = now + wait
                 st = {"status": "Error", "detail": error, "size": "", "time": "", "progress": 0}
                 slot.last_status = st
@@ -704,6 +724,7 @@ class PollCoordinator:
             ok, reason = self._storage_ok()
             if not ok:
                 with self._lock:
+                    slot.push_retries.clear()
                     slot.next_due = now + 60.0
                     st = {
                         "status": "Error",
@@ -720,6 +741,7 @@ class PollCoordinator:
                 slot.paused = True
                 slot.consecutive_errors = 0
                 slot.error_sleep = poll_base
+                slot.push_retries.clear()
             self._emit_status(slot.key, {
                 "status": "Recording", "detail": "starting",
                 "size": "", "time": "", "progress": 0,
@@ -735,14 +757,20 @@ class PollCoordinator:
             return
 
         # Offline
+        with self._lock:
+            retry_wait = slot.push_retries.pop(0) if slot.push_retries else None
         push_active = self._push_active(slot)
-        effective_base = max(poll_base, PUSH_POLL_FLOOR_S) if push_active else poll_base
-        wait = jittered_sleep(effective_base, jitter)
-        detail = f"next check ~{int(wait)}s"
-        if extra_detail:
-            detail = f"{extra_detail} - {detail}"
-        if push_active:
-            detail = f"push: listening \u00b7 {detail}"
+        if retry_wait is not None:
+            wait = retry_wait
+            detail = f"push: live reported \u00b7 retrying in {int(wait)}s"
+        else:
+            effective_base = max(poll_base, PUSH_POLL_FLOOR_S) if push_active else poll_base
+            wait = jittered_sleep(effective_base, jitter)
+            detail = f"next check ~{int(wait)}s"
+            if extra_detail:
+                detail = f"{extra_detail} - {detail}"
+            if push_active:
+                detail = f"push: listening \u00b7 {detail}"
         st = {"status": "Offline", "detail": detail, "size": "", "time": "", "progress": 0}
         with self._lock:
             slot.consecutive_errors = 0
