@@ -612,7 +612,11 @@ class OptionsPanel:
             if kind == "ffmpeg":
                 ttk.Button(cell, text="Check", command=lambda: self.check_ffmpeg(v.get())).pack(side=tk.LEFT, padx=(4, 0))
             if kind == "password":
-                ttk.Button(cell, text="Clear", command=lambda: self._commit(s, k, "")).pack(side=tk.LEFT, padx=(4, 0))
+                def _clear_pw(sec=s, key=k, var=v):
+                    var.set("")
+                    self._commit(sec, key, "")
+                    self._password_hint()
+                ttk.Button(cell, text="Clear", command=_clear_pw).pack(side=tk.LEFT, padx=(4, 0))
                 ttk.Button(cell, text="Test login", command=self.test_fishtank).pack(side=tk.LEFT, padx=(4, 0))
             hint = ttk.Label(box, text=spec["hint"], foreground=t["muted"])
             hint.grid(row=i, column=2, sticky="w")
@@ -711,9 +715,18 @@ class OptionsPanel:
         self.message.configure(text=text, foreground=t["error"] if error else t["muted"])
 
     def _commit(self, section, key, value):
+        from msr.config import SECRET_KEYS, secret_is_saved
         current = self.config.get(section, key, default_for(section, key))
         if str(value).strip() == str(current or "").strip():
-            return
+            # Encrypted secrets live in <key>_dpapi / <key>_box while the plaintext
+            # key is ""; allow Clear ("") to reach apply_setting so the saved copy is removed.
+            clearing_saved_secret = (
+                (section, key) in SECRET_KEYS
+                and not str(value).strip()
+                and bool(secret_is_saved(self.config, section, key))
+            )
+            if not clearing_saved_secret:
+                return
         try:
             saved = self.apply_setting(section, key, value)
         except Exception as e:

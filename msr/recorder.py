@@ -23,6 +23,7 @@ from msr.util import (
     layout_bases,
     matching_dirs,
     parse_channel_key,
+    read_layout_paths,
     recorded_scan_bases,
     reuse_dir,
     reuse_path,
@@ -229,7 +230,8 @@ class BackgroundCleaner:
         for ch_key, st in list(self.status_dict.items()):
             if st.get("status") in ("Recording", "Remuxing...", "Processing..."):
                 try:
-                    busy_dirs.add(channel_key_to_dirs(ch_key))
+                    plat, udir = channel_key_to_dirs(ch_key)
+                    busy_dirs.add((plat.casefold(), udir.casefold()))
                 except Exception:
                     pass
 
@@ -261,7 +263,7 @@ class BackgroundCleaner:
                 # own file to PendingDeletion once done.  See busy_dirs
                 # construction above for why the match is done on
                 # (platform, username_dir) rather than a reconstructed key.
-                if (platform, username_dir) in busy_dirs:
+                if (platform.casefold(), username_dir.casefold()) in busy_dirs:
                     logging.info(
                         f"Cleanup: {platform}/{username_dir} has an active "
                         "worker (recording/remuxing) — skipping its "
@@ -1601,25 +1603,24 @@ class StreamRecorder:
         if poller is not None:
             poller.pause_channel(channel_name)
 
-        # Find every process registered for this channel
-        procs = self.processes.get(channel_name, [])
-        alive_procs = [p for p in procs if p.is_alive()]
+        # Mark stopped and snapshot registered processes under _spawn_lock so an
+        # in-flight _launch_live_worker() or _supervise_channel() cannot register
+        # a ghost worker after we inspect self.processes.
+        with self._spawn_lock:
+            self.stopped_channels.add(channel_name)
+            procs = list(self.processes.get(channel_name, []))
+            alive_procs = [p for p in procs if p.is_alive()]
+            if not alive_procs:
+                self.processes[channel_name] = []
 
         if not alive_procs:
             logging.info(f"Channel {channel_name} is not actively running")
             self.status_dict[channel_name] = {
                 "status": "Stopped", "detail": "by user", "size": "", "time": "", "progress": 0
             }
-            # Still mark as stopped so the monitor loop doesn't auto-restart it
-            self.stopped_channels.add(channel_name)
-            # Drain any lingering dead processes from the list
-            self.processes[channel_name] = []
             self._sync_kick_push()
             return
 
-        # Mark it stopped BEFORE the kill: the supervisor must not see the dead worker in between
-        # and restart it.
-        self.stopped_channels.add(channel_name)
         # Kill them all
         for proc in alive_procs:
             logging.info(f"Stopping channel {channel_name} (PID {proc.pid})")
@@ -1639,9 +1640,10 @@ class StreamRecorder:
         else:
             logging.info(f"Channel stopped — {channel_name}: no active recording")
 
-        # Update status to Stopped and mark as intentionally stopped
-        self.stopped_channels.add(channel_name)
-        self.processes[channel_name] = []
+        # Update status to Stopped and clear the stopped channel's process list
+        with self._spawn_lock:
+            self.stopped_channels.add(channel_name)
+            self.processes[channel_name] = []
         self.status_dict[channel_name] = {
             "status": "Stopped", "detail": "by user", "size": "", "time": "", "progress": 0
         }
@@ -1683,8 +1685,25 @@ class StreamRecorder:
             return []
         try:
             platform, user_dir = channel_key_to_dirs(channel_name)
-            folder = os.path.join(self.recorded_base, platform, *user_dir.split("/"))
-            return [n for n in os.listdir(folder) if n.endswith(".ts")]
+            parts = user_dir.split("/")
+            candidates = []
+            if getattr(self, "recorded_base", None):
+                candidates.append(os.path.join(self.recorded_base, platform, *parts))
+            root = getattr(self, "root_path", None)
+            if root:
+                candidates.extend(read_layout_paths(root, "Recorded", platform, *parts))
+            found = []
+            seen = set()
+            for folder in candidates:
+                key = os.path.normcase(os.path.abspath(folder))
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    found.extend(n for n in os.listdir(folder) if n.endswith(".ts"))
+                except OSError:
+                    pass
+            return found
         except (OSError, TypeError, AttributeError):
             return []
 
@@ -1861,28 +1880,36 @@ class StreamRecorder:
         except Exception:
             pass
 
-        # Collect all alive processes across every channel
+        # Snapshot all processes under _spawn_lock after should_stop is set so
+        # no concurrent _launch_live_worker() / _supervise_channel() can leave a
+        # ghost worker outside our kill list.
+        with self._spawn_lock:
+            proc_snapshot = [
+                (ch, proc)
+                for ch, procs in self.processes.items()
+                for proc in procs
+            ]
+
         pids_to_kill = []
-        for ch, procs in self.processes.items():
-            for proc in procs:
-                if proc.is_alive():
-                    pids_to_kill.append((ch, proc.pid))
+        for ch, proc in proc_snapshot:
+            if proc.is_alive():
+                pids_to_kill.append((ch, proc.pid))
 
         for ch, pid in pids_to_kill:
             logging.info(f"Killing process tree for {ch} (PID {pid})")
             self._supervision()["killed"].add(pid)
             kill_process_tree(pid)
 
-        for ch, procs in self.processes.items():
-            for proc in procs:
-                proc.join(timeout=10)
-                if proc.is_alive():
-                    logging.warning(f"Process {ch} (PID {proc.pid}) did not terminate, force killing...")
-                    proc.kill()
-                    proc.join(timeout=5)
-        all_gone = not any(p.is_alive() for procs in self.processes.values() for p in procs)
+        for ch, proc in proc_snapshot:
+            proc.join(timeout=10)
+            if proc.is_alive():
+                logging.warning(f"Process {ch} (PID {proc.pid}) did not terminate, force killing...")
+                proc.kill()
+                proc.join(timeout=5)
+        all_gone = not any(proc.is_alive() for _ch, proc in proc_snapshot)
 
-        self.processes = {}
+        with self._spawn_lock:
+            self.processes = {}
 
         startup_thread = self._startup_cleanup_thread
         if startup_thread is not None and startup_thread.is_alive():
@@ -2044,8 +2071,12 @@ class StreamRecorder:
                          + (f", {result.failed} could not be moved (they stay in the fallback folder)"
                             if result.failed else ""))
             if result.moved_ts:
-                # Unfinished raw recordings: the leftover pass turns them into MP4s like after a crash.
-                self._launch_startup_cleanup(self._plan_startup_cleanup())
+                # Remux only the .ts files just returned from the fallback folder
+                # (never call _plan_startup_cleanup() mid-session, as that deletes
+                # .mp4.part remuxes and rescans live Recorded/ directories).
+                plan = self._plan_fallback_ts_cleanup(result.moved_ts)
+                if plan.get("files"):
+                    self._launch_startup_cleanup(plan)
         except Exception:
             logging.exception("Fallback recordings: moving them back failed - the files stay in the "
                               "fallback folder and it is tried again later")
@@ -2173,9 +2204,9 @@ class StreamRecorder:
         with self._spawn_lock:
             if ch in self._spawning:
                 return
-        procs = self.processes.get(ch, [])
-        alive = [p for p in procs if p.is_alive()]
-        self.processes[ch] = alive
+            procs = list(self.processes.get(ch, []))
+            alive = [p for p in procs if p.is_alive()]
+            self.processes[ch] = alive
         if alive:
             return
         if ch not in sv["restart_at"]:
@@ -2192,6 +2223,16 @@ class StreamRecorder:
                 self.stopped_channels.add(ch)
                 return
             code = last_proc.exitcode
+            if code == 0 and ch not in sv["handed_back"]:
+                # Drain any worker_done event posted after the top-of-tick drain
+                # and right before the worker exited with code 0.
+                try:
+                    self.update_status_from_queue()
+                except Exception as e:
+                    self._log_tick_problem("status updates", e, now)
+                if ch in self.stopped_channels:
+                    sv["restart_at"].pop(ch, None)
+                    return
             if code == 0 and ch in sv["handed_back"]:
                 sv["handed_back"].discard(ch)
                 sv["fast"].pop(ch, None)
@@ -2217,8 +2258,15 @@ class StreamRecorder:
             spawn_cfg = self._worker_config(ch)
         else:
             spawn_cfg = config_dict
-        proc = self._spawn_worker(ch, spawn_cfg)
-        self.processes[ch] = [proc]
+        with self._spawn_lock:
+            if (self.should_stop.is_set()
+                    or ch in self.stopped_channels
+                    or ch in self._spawning):
+                return
+            if any(p.is_alive() for p in self.processes.get(ch, [])):
+                return
+            proc = self._spawn_worker(ch, spawn_cfg)
+            self.processes[ch] = [proc]
         logging.info(f"Restarted process for {ch} (PID {proc.pid})")
 
     def _supervise_failed(self, ch, exc, now):
@@ -2374,6 +2422,43 @@ class StreamRecorder:
                         "pending_dir": pending_dir,
                     })
         return entries
+
+    def _plan_fallback_ts_cleanup(self, moved_ts):
+        """Build a targeted cleanup plan for raw .ts files returned from fallback.
+
+        Unlike ``_plan_startup_cleanup()``, this is safe to call mid-session: it
+        never removes ``.mp4.part`` files (live workers may be remuxing) and never
+        scans unrelated ``Recorded/`` directories.
+        """
+        snapshot_time = time.time()
+        entries = []
+        root_abs = os.path.abspath(self.root_path)
+        _rec_base, def_proc, def_pend = layout_bases(self.root_path)
+        processed_base = getattr(self, "processed_base", None) or def_proc
+        pending_base = getattr(self, "pending_base", None) or def_pend
+        for ts_path in (moved_ts or ()):
+            if not ts_path or not os.path.isfile(ts_path):
+                continue
+            try:
+                rel = os.path.relpath(os.path.abspath(ts_path), root_abs)
+            except ValueError:
+                continue
+            parts = [p for p in rel.replace("\\", "/").split("/") if p]
+            # Expect Recorded/<platform>/<user>[/<subuser>]/<file>.ts
+            if len(parts) < 4 or parts[0].lower() != "recorded" or parts[0] == "..":
+                continue
+            platform = parts[1]
+            username_dir = os.path.join(*parts[2:-1])
+            processed_path = reuse_path(processed_base, platform, username_dir)
+            pending_dir = reuse_path(pending_base, platform, username_dir)
+            os.makedirs(processed_path, exist_ok=True)
+            os.makedirs(pending_dir, exist_ok=True)
+            entries.append({
+                "raw_file": ts_path,
+                "processed_path": processed_path,
+                "pending_dir": pending_dir,
+            })
+        return {"files": entries, "snapshot_time": snapshot_time}
 
     def _plan_startup_cleanup(self):
         """Snapshot leftovers before the recorders launch.
@@ -2561,13 +2646,16 @@ class StreamRecorder:
                 pass
             file_size_gb = file_size / (1024**3)
             scaled_timeout = max(ffmpeg_timeout, int(file_size_gb * 60) + 120)
+            sem_kw = {"remux_sem": self.remux_sem} if self.remux_sem is not None else {}
             if background:
                 success, mp4_size, error = remux_to_mp4(
                     raw_file, mp4_file, ffmpeg_path, logging.getLogger(), scaled_timeout,
-                    low_priority=True, cancel_event=self._startup_cleanup_cancel)
+                    low_priority=True, cancel_event=self._startup_cleanup_cancel,
+                    **sem_kw)
             else:
                 success, mp4_size, error = remux_to_mp4(
-                    raw_file, mp4_file, ffmpeg_path, logging.getLogger(), scaled_timeout)
+                    raw_file, mp4_file, ffmpeg_path, logging.getLogger(), scaled_timeout,
+                    **sem_kw)
             if success:
                 try:
                     os.remove(marker)

@@ -84,10 +84,20 @@ class Manager:
             else (act.ACTION_PENDING, act.ACTION_PERMANENT)
 
     def recycle_problem(self, plan) -> str | None:
-        sample = plan.items[0].path if plan is not None and plan.items else (self.panel.get_roots().streams_dir or ".")
-        total = plan.bytes if plan is not None else 0
         check = self.ctx.recycle_problem or act.recycle_bin_problem
-        return check(sample, total)
+        if plan is None or not plan.items:
+            sample = self.panel.get_roots().streams_dir or "."
+            return check(sample, plan.bytes if plan is not None else 0)
+        by_drive: dict[str, tuple[str, int]] = {}
+        for item in plan.items:
+            drive = os.path.splitdrive(os.path.abspath(item.path))[0].upper()
+            sample, total = by_drive.get(drive, (item.path, 0))
+            by_drive[drive] = (sample, total + item.size)
+        for sample, total in by_drive.values():
+            problem = check(sample, total)
+            if problem:
+                return problem
+        return None
 
     def can_act(self) -> str | None:
         panel = self.panel

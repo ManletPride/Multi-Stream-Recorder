@@ -19,15 +19,38 @@ def pid_alive(pid):
         return False
     if os.name == "nt":
         import ctypes
-        handle = ctypes.windll.kernel32.OpenProcess(0x100000, False, int(pid))
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
+        handle = k32.OpenProcess(SYNCHRONIZE, False, int(pid))
         if not handle:
             return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
+        try:
+            return k32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+        finally:
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except OSError:
         return False
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{int(pid)}/stat", "r", encoding="ascii", errors="replace") as fh:
+                stat_text = fh.read()
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                state = stat_text[rparen + 2:rparen + 3]
+                if state == "Z":
+                    return False
+        except OSError:
+            pass
     return True
 
 

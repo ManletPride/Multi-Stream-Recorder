@@ -193,6 +193,7 @@ class ClipEditor:
         self.win.resizable(True, True)
         self.win.minsize(*MIN_SIZE)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.bind("<Destroy>", self._on_destroy, add="+")
         self._build(body)
         self._bind_keys()
         self.win.update_idletasks()   # larger fonts / DPI: never smaller than the controls need
@@ -722,7 +723,10 @@ class ClipEditor:
         L = self.marks.length or 0.0
         prev_span = self.view.span(L)
         self.pos = min(p, L or p)
-        ended = self.audio is not None and self.audio.ended() and p >= L - 0.5
+        ended = (
+            (self.audio is not None and self.audio.ended() and p >= L - 0.5)
+            or (self.audio is None and L > 0 and p >= L)
+        )
         if (self._stop_at is not None and p >= self._stop_at) or ended:
             self._stop_playback(wait=False)
             self._request_frame()
@@ -967,19 +971,29 @@ class ClipEditor:
             if not self._closed:
                 self._job = self.win.after(PLAY_POLL_MS if self.playing else POLL_MS, self._poll)
 
-    def close(self) -> None:
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self.win:
+            return
+        if not self._closed:
+            self.close(_destroying=True)
+
+    def close(self, _destroying: bool = False) -> None:
+        if self._closed:
+            return
         self._closed = True
         self._wave_stop()
         self._stop_playback()
         if self._job is not None:
+            job, self._job = self._job, None
             try:
-                self.win.after_cancel(self._job)
+                self.win.after_cancel(job)
             except tk.TclError:
                 pass
-        try:
-            self.win.destroy()
-        except tk.TclError:
-            pass
+        if not _destroying:
+            try:
+                self.win.destroy()
+            except tk.TclError:
+                pass
 
 
 def open_editor(parent, src, **kw) -> ClipEditor | None:

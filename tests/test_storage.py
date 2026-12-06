@@ -598,13 +598,21 @@ class RecorderWatchTests(unittest.TestCase):
         rec = self.recorder(self.fb)
         put(self.fb, "Processed/twitch/a/x.mp4", "mp4")
         put(self.fb, "Recorded/twitch/a/y.ts", "ts")
-        with mock.patch.object(rec, "_plan_startup_cleanup", return_value="plan") as plan, \
+        # An active worker's in-progress remux .part must NOT be removed mid-session
+        active_part = put(self.drive.path, "Processed/twitch/b/live.mp4.part", "part")
+        with mock.patch.object(rec, "_plan_startup_cleanup") as startup_plan, \
                 mock.patch.object(rec, "_launch_startup_cleanup") as launch:
             rec._fallback_return_main()
         self.assertTrue(os.path.isfile(os.path.join(self.drive.path, "Processed/twitch/a/x.mp4")))
         self.assertTrue(os.path.isfile(os.path.join(self.drive.path, "Recorded/twitch/a/y.ts")))
-        plan.assert_called_once()
-        launch.assert_called_once_with("plan")
+        self.assertTrue(os.path.isfile(active_part))
+        startup_plan.assert_not_called()
+        launch.assert_called_once()
+        launched_plan = launch.call_args[0][0]
+        self.assertEqual(
+            [os.path.basename(e["raw_file"]) for e in launched_plan["files"]],
+            ["y.ts"],
+        )
 
     def test_move_back_never_raises(self):
         rec = self.recorder(self.fb)

@@ -96,7 +96,7 @@ def check_stream_kick_api(channel_name, logger, timeout=15, cookies_file=None):
     logger.info(f"Kick check (streamlink): {redact_cmd_for_log(check_cmd)}")
 
     try:
-        result = subprocess.run(check_cmd, capture_output=True, text=True, timeout=timeout, **no_window_kwargs())
+        result = subprocess.run(check_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
         logger.info(f"Kick streamlink check returncode={result.returncode}")
 
         if result.stdout:
@@ -348,7 +348,7 @@ def _find_rumble_live_url(url, logger, timeout, cookies_file, impersonate=False,
 
     logger.info(f"Rumble playlist scan: {redact_cmd_for_log(cmd)}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **no_window_kwargs())
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
     except subprocess.TimeoutExpired:
         logger.warning("Rumble playlist scan timed out")
         if state is not None:
@@ -688,7 +688,7 @@ def check_stream_ytdlp(url, logger, timeout=30, cookies_file=None, info=None):
     logger.info(f"Check cmd (yt-dlp): {redact_cmd_for_log(check_cmd)}")
 
     try:
-        check = subprocess.run(check_cmd, capture_output=True, text=True, timeout=timeout, **no_window_kwargs())
+        check = subprocess.run(check_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
         logger.info(f"Check returncode={check.returncode}")
 
         # Check for outdated yt-dlp-ejs challenge solver regardless of returncode —
@@ -812,7 +812,7 @@ def check_stream_ytdlp(url, logger, timeout=30, cookies_file=None, info=None):
                     impersonate_cmd.extend(["--", url])
                     try:
                         retry = subprocess.run(impersonate_cmd, capture_output=True,
-                                               text=True, timeout=timeout, **no_window_kwargs())
+                                               text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
                         if retry.returncode == 0 and retry.stdout:
                             data = json.loads(retry.stdout)
                             _fill_check_info(info, data)
@@ -1991,7 +1991,7 @@ def check_stream_streamlink(url, logger, timeout=30):
     logger.info(f"Check cmd: {redact_cmd_for_log(check_cmd)}")
 
     try:
-        check = subprocess.run(check_cmd, capture_output=True, text=True, timeout=timeout, **no_window_kwargs())
+        check = subprocess.run(check_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
         logger.info(f"Check returncode={check.returncode}")
 
         title = None

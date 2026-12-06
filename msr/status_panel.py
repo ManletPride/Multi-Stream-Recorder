@@ -328,29 +328,42 @@ class StatusPanel:
         self.io_meter_label.configure(bg=t["bg"], fg=fg, text=format_header(snap))
 
     def _refresh_io_meter(self) -> None:
+        reschedule = True
         try:
-            if not self.root.winfo_viewable():
-                self.root.after(1000, self._refresh_io_meter)
+            try:
+                if not self.root.winfo_viewable():
+                    return
+            except tk.TclError:
+                reschedule = False
                 return
+            sizes = {}
+            details = []
+            rec = self._get_recorder()
+            try:
+                if rec and rec.is_running:
+                    for ch_name, st in list(rec.status_dict.items()):
+                        if not isinstance(st, dict):
+                            continue
+                        if not str(st.get("status", "")).lower().startswith("recording"):
+                            continue
+                        details.append(st.get("detail", ""))
+                        raw = st.get("size_bytes")
+                        if isinstance(raw, (int, float)) and raw >= 0:
+                            sizes[ch_name] = int(raw)
+            except Exception:
+                pass
+            self._io_sampler.sample(msr_sizes=sizes, msr_stream_mbps=sum_stream_mbps(details))
+            self._paint_io_meter()
         except tk.TclError:
-            return
-        sizes = {}
-        details = []
-        rec = self._get_recorder()
-        try:
-            if rec and rec.is_running:
-                for ch_name, st in rec.status_dict.items():
-                    if not str(st.get("status", "")).lower().startswith("recording"):
-                        continue
-                    details.append(st.get("detail", ""))
-                    raw = st.get("size_bytes")
-                    if isinstance(raw, (int, float)) and raw >= 0:
-                        sizes[ch_name] = int(raw)
+            reschedule = False
         except Exception:
-            pass
-        self._io_sampler.sample(msr_sizes=sizes, msr_stream_mbps=sum_stream_mbps(details))
-        self._paint_io_meter()
-        self.root.after(1000, self._refresh_io_meter)
+            logging.debug("IO meter refresh failed", exc_info=True)
+        finally:
+            if reschedule:
+                try:
+                    self.root.after(1000, self._refresh_io_meter)
+                except tk.TclError:
+                    pass
 
     def _paint_tg_queue(self) -> bool:
         up = self._get_telegram_uploader()
@@ -454,7 +467,7 @@ class StatusPanel:
             iid_by_key[key] = iid
         from msr.gui import ordered_status_keys
         ordered = ordered_status_keys(
-            keys, rec.status_dict, roster,
+            keys, dict(rec.status_dict), roster,
             recording_first=bool(self.recording_first_var.get()),
         )
         if ordered == keys:
@@ -484,12 +497,13 @@ class StatusPanel:
         jobs = []
         seen = set()
         roster = [ch["name"] for ch in self._get_channels()]
-        extra = [k for k in rec.status_dict if k not in roster]
+        snap = dict(rec.status_dict)
+        extra = [k for k in snap if k not in roster]
         for ch_name in roster + extra:
             if ch_name in seen:
                 continue
             seen.add(ch_name)
-            st = rec.status_dict.get(ch_name) or {}
+            st = snap.get(ch_name) or {}
             if not channel_status_allows_clip(st.get("status", "")):
                 continue
             path = st.get("raw_file") or ""

@@ -732,8 +732,19 @@ class RosterPanel:
         self.schedule_badge_redraw()
 
     def _periodic_cookie_check(self) -> None:
-        self.update_cookie_status()
-        self.root.after(300_000, self._periodic_cookie_check)
+        reschedule = True
+        try:
+            self.update_cookie_status()
+        except tk.TclError:
+            reschedule = False
+        except Exception:
+            logging.debug("periodic cookie check failed", exc_info=True)
+        finally:
+            if reschedule:
+                try:
+                    self.root.after(300_000, self._periodic_cookie_check)
+                except tk.TclError:
+                    pass
 
     # ── Context menu & per-channel actions ──────────────────────────────────
 

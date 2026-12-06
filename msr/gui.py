@@ -1191,135 +1191,166 @@ def main_gui(config):
                 root.after_cancel(prev)
             except tk.TclError:
                 pass
-        _status_after_id[0] = root.after(delay_ms, refresh_status)
+        try:
+            _status_after_id[0] = root.after(delay_ms, refresh_status)
+        except tk.TclError:
+            _status_after_id[0] = None
 
     def refresh_status():
         _status_after_id[0] = None
+        reschedule = True
         try:
-            status_panel.show_storage_notice(
-                recorder.storage_notice() if recorder and recorder.is_running else "",
-            )
-        except Exception as e:
-            logging.debug(f"storage notice: {e}")
+            try:
+                status_panel.show_storage_notice(
+                    recorder.storage_notice() if recorder and recorder.is_running else "",
+                )
+            except tk.TclError:
+                reschedule = False
+                return
+            except Exception as e:
+                logging.debug(f"storage notice: {e}")
 
-        if recorder and recorder.is_running:
-            recorder.update_status_from_queue()
-            tree = status_panel.tree
+            if recorder and recorder.is_running:
+                recorder.update_status_from_queue()
+                tree = status_panel.tree
 
-            existing = {}
-            for iid in tree.get_children():
-                try:
-                    key = tree.set(iid, "_key")
-                except tk.TclError:
-                    key = ""
-                if key:
-                    existing[key] = iid
+                existing = {}
+                for iid in tree.get_children():
+                    try:
+                        key = tree.set(iid, "_key")
+                    except tk.TclError:
+                        key = ""
+                    if key:
+                        existing[key] = iid
 
-            seen = set()
-            for ch_name in recorder.status_dict:
-                seen.add(ch_name)
-                st = recorder.status_dict.get(ch_name, {"status": "Unknown", "detail": "", "size": "", "time": ""})
-                curr = st["status"].lower()
+                status_snapshot = list(recorder.status_dict.items())
+                seen = set()
+                for ch_name, raw_st in status_snapshot:
+                    seen.add(ch_name)
+                    st = raw_st if isinstance(raw_st, dict) else {"status": "Unknown", "detail": "", "size": "", "time": ""}
+                    status_text = str(st.get("status", "Unknown") or "Unknown")
+                    curr = status_text.lower()
 
-                if "recording" in curr:
-                    detail = st.get("detail", "")
-                    display = f"Recording  {detail}" if detail else "Recording"
-                else:
-                    display = st["status"]
-                    if st.get("detail"):
-                        display += f" ({st['detail']})"
+                    if "recording" in curr:
+                        detail = st.get("detail", "")
+                        display = f"Recording  {detail}" if detail else "Recording"
+                    else:
+                        display = status_text
+                        if st.get("detail"):
+                            display += f" ({st['detail']})"
 
-                plat_label = _status_platform_label(ch_name)
+                    plat_label = _status_platform_label(ch_name)
 
-                if "recording" in curr:
-                    tag = "recording"
-                    if "remuxing" in (st.get("detail") or "").lower():
+                    if "recording" in curr:
+                        tag = "recording"
+                        if "remuxing" in (st.get("detail") or "").lower():
+                            tag = "remuxing"
+                        _notified_complete.discard(ch_name)
+                        if ch_name not in _notified_live and "starting" not in st.get("detail", ""):
+                            _notified_live.add(ch_name)
+                            sounds.play("live")
+                            if notifications_enabled:
+                                send_notification(
+                                    "Stream Recording", f"Now recording: {ch_name}",
+                                    category="recording", channel=ch_name,
+                                )
+                    elif "remuxing" in curr or "pending" in curr:
                         tag = "remuxing"
-                    _notified_complete.discard(ch_name)
-                    if ch_name not in _notified_live and "starting" not in st.get("detail", ""):
-                        _notified_live.add(ch_name)
-                        sounds.play("live")
+                    elif "checking" in curr or "initializing" in curr:
+                        tag = "checking"
+                    elif "error" in curr or "failed" in curr:
+                        tag = "error"
+                        sounds.play("problem", f"{ch_name}:{display}")
                         if notifications_enabled:
                             send_notification(
-                                "Stream Recording", f"Now recording: {ch_name}",
-                                category="recording", channel=ch_name,
+                                "Recording Error", f"{ch_name}: {display}",
+                                category="error", channel=ch_name, detail=display,
                             )
-                elif "remuxing" in curr or "pending" in curr:
-                    tag = "remuxing"
-                elif "checking" in curr or "initializing" in curr:
-                    tag = "checking"
-                elif "error" in curr or "failed" in curr:
-                    tag = "error"
-                    sounds.play("problem", f"{ch_name}:{display}")
-                    if notifications_enabled:
-                        send_notification(
-                            "Recording Error", f"{ch_name}: {display}",
-                            category="error", channel=ch_name, detail=display,
-                        )
-                elif "completed" in curr:
-                    tag = "completed"
-                    _notified_live.discard(ch_name)
-                    if notifications_enabled and ch_name not in _notified_complete:
-                        _notified_complete.add(ch_name)
-                        send_notification(
-                            "Recording Complete", f"{ch_name}: {st.get('detail', '')}",
-                            category="complete", channel=ch_name,
-                        )
-                elif "offline" in curr:
-                    tag = "offline"
-                    _notified_live.discard(ch_name)
-                elif "stopped" in curr:
-                    tag = "stopped"
-                    _notified_live.discard(ch_name)
-                else:
-                    tag = "unknown"
+                    elif "completed" in curr:
+                        tag = "completed"
+                        _notified_live.discard(ch_name)
+                        if notifications_enabled and ch_name not in _notified_complete:
+                            _notified_complete.add(ch_name)
+                            send_notification(
+                                "Recording Complete", f"{ch_name}: {st.get('detail', '')}",
+                                category="complete", channel=ch_name,
+                            )
+                    elif "offline" in curr:
+                        tag = "offline"
+                        _notified_live.discard(ch_name)
+                    elif "stopped" in curr:
+                        tag = "stopped"
+                        _notified_live.discard(ch_name)
+                    else:
+                        tag = "unknown"
 
-                disp_name = _status_display_name(ch_name)
-                new_vals = (
-                    disp_name, display,
-                    st.get("size", ""), st.get("time", ""),
-                    plat_label, ch_name,
-                )
-                iid = existing.get(ch_name)
-                if iid is None:
-                    tree.insert("", tk.END, values=new_vals, tags=(tag,))
-                else:
-                    old_vals = tuple(tree.item(iid, "values"))
-                    old_tags = tree.item(iid, "tags")
-                    if old_vals != tuple(str(v) for v in new_vals):
-                        tree.item(iid, values=new_vals, tags=(tag,))
-                    elif not old_tags or old_tags[0] != tag:
-                        tree.item(iid, tags=(tag,))
+                    disp_name = _status_display_name(ch_name)
+                    new_vals = (
+                        disp_name, display,
+                        st.get("size", ""), st.get("time", ""),
+                        plat_label, ch_name,
+                    )
+                    iid = existing.get(ch_name)
+                    if iid is None:
+                        tree.insert("", tk.END, values=new_vals, tags=(tag,))
+                    else:
+                        old_vals = tuple(tree.item(iid, "values"))
+                        old_tags = tree.item(iid, "tags")
+                        if old_vals != tuple(str(v) for v in new_vals):
+                            tree.item(iid, values=new_vals, tags=(tag,))
+                        elif not old_tags or old_tags[0] != tag:
+                            tree.item(iid, tags=(tag,))
 
-            for key, iid in existing.items():
-                if key not in seen:
-                    tree.delete(iid)
+                for key, iid in existing.items():
+                    if key not in seen:
+                        tree.delete(iid)
 
-            status_panel.reorder_rows()
+                status_panel.reorder_rows()
 
-            if tray_icon is not None:
-                active = sum(
-                    1 for ch_name in recorder.status_dict
-                    if recorder.status_dict.get(ch_name, {}).get("status", "").lower().startswith("recording")
-                )
-                new_title = f"Multi-Stream Recorder \u2014 {active} recording" if active else "Multi-Stream Recorder \u2014 idle"
-                if new_title != _last_tray_title[0]:
-                    tray_icon.title = new_title
-                    _last_tray_title[0] = new_title
+                if tray_icon is not None:
+                    active = sum(
+                        1 for _ch, raw_st in status_snapshot
+                        if isinstance(raw_st, dict)
+                        and str(raw_st.get("status", "")).lower().startswith("recording")
+                    )
+                    new_title = f"Multi-Stream Recorder \u2014 {active} recording" if active else "Multi-Stream Recorder \u2014 idle"
+                    if new_title != _last_tray_title[0]:
+                        try:
+                            tray_icon.title = new_title
+                            _last_tray_title[0] = new_title
+                        except Exception:
+                            logging.debug("tray title update failed", exc_info=True)
 
-        roster_panel.live_tick()
-        _schedule_status_refresh(2500)
+            roster_panel.live_tick()
+        except tk.TclError:
+            reschedule = False
+        except Exception:
+            logging.exception("refresh_status failed")
+        finally:
+            if reschedule:
+                _schedule_status_refresh(2500)
 
     def refresh_logs():
-        batch = []
-        while len(batch) < 50:
-            try:
-                batch.append(log_queue.get_nowait())
-            except stdlib_queue.Empty:
-                break
-        if batch:
-            log_follow.append(batch)
-        root.after(500, refresh_logs)
+        reschedule = True
+        try:
+            batch = []
+            while len(batch) < 50:
+                try:
+                    batch.append(log_queue.get_nowait())
+                except stdlib_queue.Empty:
+                    break
+            if batch:
+                log_follow.append(batch)
+        except tk.TclError:
+            reschedule = False
+        except Exception:
+            logging.debug("refresh_logs failed", exc_info=True)
+        finally:
+            if reschedule:
+                try:
+                    root.after(500, refresh_logs)
+                except tk.TclError:
+                    pass
 
     # ── Recording controls ──
     def start_recording(interactive=True):
@@ -1707,6 +1738,13 @@ def main_gui(config):
         except Exception:
             pass
         if after_children is not None:
+            # Release the single-instance lock before spawning a relaunched copy
+            # so it does not exit immediately seeing our still-held lock.
+            try:
+                from msr.util import release_single_instance
+                release_single_instance()
+            except Exception:
+                pass
             try:
                 after_children()
             except Exception:

@@ -178,6 +178,10 @@ def main_headless(config):
         logging.debug("telegram stop", exc_info=True)
     if app.after_children is not None:  # update install: the helper waits for this process to exit
         try:
+            release_single_instance()
+        except Exception:
+            pass
+        try:
             app.after_children()
         except Exception:
             logging.exception("Failed to start update helper")

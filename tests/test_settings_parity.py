@@ -47,7 +47,6 @@ class SettingsParityTests(unittest.TestCase):
             (("Timeouts", "poll_interval_minutes", "abc"), "invalid"),
             (("Recording", "split_on_resolution_change", "maybe"), "invalid"),
             (("Clipping", "screenshot_format", "gif"), "invalid"),
-            (("Paths", "streams_dir", os.path.join(self.tmp.name, "nope")), "invalid"),
             (("Nope", "thing", "1"), "not_found"),
             (("Fishtank", "password_dpapi", "x"), "invalid"),
             (("Timeouts", "poll_interval_minutes", "2"), "ok"),
@@ -58,8 +57,11 @@ class SettingsParityTests(unittest.TestCase):
     def test_recordings_folder_refused_while_recording(self):
         other = os.path.join(self.tmp.name, "other")
         os.makedirs(other)
-        self.assertEqual(self.both("Paths", "streams_dir", other, recording=True), ("conflict", "conflict"))
-        self.assertEqual(self.both("Paths", "streams_dir", other), ("ok", "ok"))
+        # Remote control API forbids changing Paths.streams_dir (widens delete/write roots);
+        # local Options tab (control.apply_setting) still validates & applies when idle.
+        self.assertEqual(self.both("Paths", "streams_dir", os.path.join(self.tmp.name, "nope")), ("forbidden", "invalid"))
+        self.assertEqual(self.both("Paths", "streams_dir", other, recording=True), ("forbidden", "conflict"))
+        self.assertEqual(self.both("Paths", "streams_dir", other), ("forbidden", "ok"))
 
     def test_poll_interval_goes_live_through_the_recorder_lane(self):
         rec = FakeRecorder(["kickone"])

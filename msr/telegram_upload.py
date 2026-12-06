@@ -164,8 +164,14 @@ class Uploader:
             fallback = str(self.config.get("Paths", "fallback_dir", fallback="") or "").strip()
         except Exception:
             fallback = ""
-        if fallback and fallback.lower() != "off":
-            roots.append(fallback)
+        if fallback.lower() != "off":
+            try:
+                from msr import storage
+                fb_root = storage.fallback_root(fallback, streams)
+            except Exception:
+                fb_root = fallback or None
+            if fb_root and fb_root not in roots:
+                roots.append(fb_root)
         return roots
 
     def _parts_root(self) -> str:
@@ -275,15 +281,21 @@ class Uploader:
         return settings
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
+        try:
+            while not self._stop.is_set():
+                try:
+                    self.step()
+                except Exception:
+                    log.exception("Telegram uploads")
+                if self._stop.is_set():
+                    break
+                self._wake.wait(self._pause())
+                self._wake.clear()
+        finally:
             try:
-                self.step()
+                self.transport.close()
             except Exception:
-                log.exception("Telegram uploads")
-            if self._stop.is_set():
-                break
-            self._wake.wait(self._pause())
-            self._wake.clear()
+                log.debug("Telegram: closing the session", exc_info=True)
 
     def _pause(self) -> float:
         if not self._tests.empty():
@@ -399,7 +411,7 @@ class Uploader:
                 return False
             self._set("paused", blocked["message"], blocked["message"])
             return True
-        if blocked["fp"] != settings.dest_fp() or self.clock() >= blocked["until"]:
+        if blocked.get("global_fp", blocked["fp"]) != settings.dest_fp() or self.clock() >= blocked["until"]:
             self._blocked = None
             return False
         self._set("paused", blocked["message"], blocked["message"])
@@ -429,6 +441,8 @@ class Uploader:
         job["next_try"] = 0
         self._set("paused", job["error"], job["error"])
         self._part = None
+        if job.get("id"):
+            self._cleanup_dir(job["id"])
         log.error("Telegram: %s — %s", job.get("name") or "recording", job["error"])
 
     def _action(self, job, settings: Settings):
@@ -695,18 +709,34 @@ class Uploader:
             text = scrub(str(err), *settings.secrets())
             self._blocked = {"kind": "auth", "fp": settings.credential_fp(), "until": 0, "message": text}
             clear_session(self.data_dir)
+            try:
+                self.transport.close()
+            except Exception:
+                log.debug("Telegram: closing transport after auth failure", exc_info=True)
             job["error"] = text
             self._set("paused", text, text)
             log.error("Telegram: sign-in failed (%s)", type(exc).__name__)
             return
         if isinstance(err, (DestinationRejected, NotInstalled)):
             text = message or "Telegram refused the group or topic. The recording stays on disk."
-            self._blocked = {"kind": "config", "fp": settings.dest_fp(), "until": self.clock() + 600,
-                             "message": text}
+            until = self.clock() + 600
+            global_fp = self._get_settings().dest_fp()
+            self._blocked = {
+                "kind": "config",
+                "fp": settings.dest_fp(),
+                "global_fp": global_fp,
+                "until": until,
+                "message": text,
+            }
+            job["next_try"] = until
             job["error"] = text
             self._set("paused", text, text)
             log.error("Telegram: %s", text)
             return
+        try:
+            self.transport.close()
+        except Exception:
+            log.debug("Telegram: closing transport after send error", exc_info=True)
         self._retry(job, settings, message or "the upload failed")
 
     def _retry(self, job, settings, message) -> None:

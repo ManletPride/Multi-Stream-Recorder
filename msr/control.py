@@ -390,7 +390,9 @@ REMOTE_BLOCKED_SETTINGS = frozenset({
     ("advanced", "ffmpeg_path"),
     ("clipping", "clips_dir"),
     ("paths", "channels_file"),
+    ("paths", "cookies_file"),
     ("paths", "fallback_dir"),
+    ("paths", "streams_dir"),
     ("gui", "window_state_file"),
 })
 
@@ -1766,6 +1768,9 @@ class Controller:
             return {"installing": self.app.update_state["tag"], "relaunch": [self.app.mode] + relaunch}
         self._confirm(args, " ".join(plan["message"].split()))
         if plan["action"] == "git_pull":
+            rec = self.app.recorder
+            if is_running_session(rec):
+                rec.stop()
             ok, text = git_pull_ff_only(target)
             if not ok:
                 logging.warning("In-app update failed: git pull --ff-only: %s", text)

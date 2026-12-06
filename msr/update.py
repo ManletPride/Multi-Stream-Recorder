@@ -71,7 +71,7 @@ MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024
 MAX_MEMBER_BYTES = 8 * 1024 * 1024
 
 
-def zipball_url_is_allowed(url):
+def zipball_url_is_allowed(url, *, allow_cdn=True):
     """True if *url* is HTTPS GitHub for this repository (or GitHub's signed redirect host)."""
     try:
         parsed = urlparse(url)
@@ -83,7 +83,7 @@ def zipball_url_is_allowed(url):
     if host not in ALLOWED_HOSTS:
         return False
     if host == "objects.githubusercontent.com":
-        return True
+        return bool(allow_cdn)
     path = (parsed.path or "").lower()
     repo_slug = f"/{GITHUB_OWNER}/{GITHUB_REPO}/".lower()
     if host == "api.github.com":
@@ -186,8 +186,22 @@ def staging_is_valid(staging_dir):
     return os.path.isfile(launcher) and os.path.isfile(init_py)
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+class _GitHubOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every redirect hop BEFORE issuing the redirected request."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        from urllib.parse import urljoin
+        target = urljoin(req.full_url, newurl)
+        if not zipball_url_is_allowed(target, allow_cdn=True):
+            raise ValueError("update redirected off GitHub")
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
 def download_zipball(url, dest_path, timeout=60):
-    if not zipball_url_is_allowed(url):
+    if not zipball_url_is_allowed(url, allow_cdn=False):
         raise ValueError("update URL is not GitHub HTTPS")
     req = urllib.request.Request(url, headers={
         "Accept": "application/vnd.github+json, application/zip",
@@ -195,9 +209,18 @@ def download_zipball(url, dest_path, timeout=60):
     })
     written = 0
     from msr.tls import https_context
-    with urllib.request.urlopen(req, timeout=timeout, context=https_context()) as resp:
+    ctx = https_context()
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        cm = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    else:
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx),
+            _GitHubOnlyRedirectHandler(),
+        )
+        cm = opener.open(req, timeout=timeout)
+    with cm as resp:
         final = resp.geturl() or url
-        if not zipball_url_is_allowed(final):
+        if not zipball_url_is_allowed(final, allow_cdn=True):
             raise ValueError("update redirected off GitHub")
         parent = os.path.dirname(dest_path)
         if parent:

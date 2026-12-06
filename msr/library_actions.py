@@ -105,6 +105,7 @@ class Library:
     pending_top: str              # where PendingDeletion is (or will be created)
     streams_dir: str
     folders: dict = field(default_factory=dict)  # category -> every case variant
+    clips_top: str = ""           # canonical Clips destination (even if not created yet)
 
     def _places(self):
         if self.folders:
@@ -144,8 +145,22 @@ def resolve_library(roots: lib.Roots) -> Library:
     if clip_paths:
         folders["clips"] = clip_paths
         tops["clips"] = lib.primary_dir(clip_paths, "clips")
+    clips_top = tops.get("clips") or ""
+    if not clips_top:
+        if clips:
+            abs_clips = os.path.abspath(clips)
+            if (os.path.dirname(abs_clips) != abs_clips
+                    and not (streams and _norm(abs_clips) == _norm(streams))
+                    and not (os.path.lexists(abs_clips) and is_link_path(abs_clips))):
+                clips_top = abs_clips
+        elif streams and os.path.isdir(streams) and not is_link_path(streams):
+            abs_streams = os.path.abspath(streams)
+            if os.path.dirname(abs_streams) != abs_streams:
+                cand = os.path.join(abs_streams, "Clips")
+                if not (os.path.lexists(cand) and is_link_path(cand)):
+                    clips_top = cand
     pending = tops.get("pending") or (os.path.join(os.path.abspath(streams), PENDING_DELETION_FOLDER) if streams else "")
-    return Library(tops, pending, os.path.abspath(streams) if streams else "", folders)
+    return Library(tops, pending, os.path.abspath(streams) if streams else "", folders, clips_top)
 
 
 # ------------------------------------------------------------------ guard
@@ -208,17 +223,38 @@ class Guard:
     def channel_busy(self, platform: str, channel: str) -> bool:
         if self._unknown_busy:
             return True
-        return (platform.lower(), channel.replace("\\", "/").lower()) in self._busy_channels
+        plat = platform.lower()
+        chan = channel.replace("\\", "/").lower()
+        for bp, bc in self._busy_channels:
+            if plat == bp and (chan == bc or chan.startswith(bc + "/")):
+                return True
+        return False
 
-    def _location(self, path: str):
+    def _location(self, path: str, *, allow_missing_top: bool = False):
         """(category, top, relative parts) for a path below an allowed top, else None.
 
         Every case variant counts (``processed`` and ``Processed``), so a file in the
-        Windows-era tree can be managed. Extra Library folders are not in here."""
+        Windows-era tree can be managed. Extra Library folders are not in here.
+        When ``allow_missing_top`` is true (restore destinations), canonical top folders
+        under ``streams_dir`` (or a configured ``clips_top``) that do not exist on disk
+        yet are also accepted, provided no existing path on disk is a link/junction."""
         for category, top in self.library._places():
             if inside(path, top):
                 rel = os.path.relpath(os.path.abspath(path), top).replace("\\", "/").split("/")
                 return category, top, rel
+        if allow_missing_top:
+            streams = self.library.streams_dir
+            if streams and os.path.isdir(streams) and not is_link_path(streams) and os.path.dirname(streams) != streams:
+                for category, name in (("processed", "Processed"), ("recorded", "Recorded"), ("clips", "Clips")):
+                    cand = os.path.join(streams, name)
+                    if not os.path.lexists(cand) and inside(path, cand):
+                        rel = os.path.relpath(os.path.abspath(path), cand).replace("\\", "/").split("/")
+                        return category, cand, rel
+            clips_top = self.library.clips_top
+            if clips_top and not os.path.lexists(clips_top) and os.path.dirname(clips_top) != clips_top:
+                if inside(path, clips_top):
+                    rel = os.path.relpath(os.path.abspath(path), clips_top).replace("\\", "/").split("/")
+                    return "clips", clips_top, rel
         return None
 
     def _problem_in_path(self, path: str, top: str, rel: list[str], last_is_dir: bool) -> str | None:
@@ -286,15 +322,20 @@ class Guard:
                 return "It is not empty."
         except OSError as exc:
             return f"It cannot be read ({exc.strerror or exc})."
-        if len(rel) >= 2 and self.channel_busy(rel[0], "/".join(rel[1:])):
-            return "This channel is recording right now."
-        if len(rel) == 1 and any(c[0] == rel[0].lower() for c in self._busy_channels):
+        if len(rel) >= 2:
+            plat = rel[0].lower()
+            chan = "/".join(rel[1:]).lower()
+            if self.channel_busy(rel[0], "/".join(rel[1:])) or any(
+                bp == plat and bc.startswith(chan + "/") for bp, bc in self._busy_channels
+            ):
+                return "This channel is recording right now."
+        if len(rel) == 1 and (self._unknown_busy or any(c[0] == rel[0].lower() for c in self._busy_channels)):
             return "A channel of this site is recording right now."
         return None
 
     def check_destination(self, path: str) -> str | None:
         """Where a restored file would go: inside a library folder, no links on the way, free."""
-        located = self._location(path)
+        located = self._location(path, allow_missing_top=True)
         if located is None:
             return "The original place is outside the library folders."
         category, top, rel = located
@@ -302,8 +343,18 @@ class Guard:
             return "The original place is the PendingDeletion folder itself."
         if len(rel) < 2:
             return "The original place is not a channel folder."
+        if self.library.streams_dir and os.path.lexists(self.library.streams_dir) and is_link_path(self.library.streams_dir):
+            return "The recordings folder is a link or junction."
         if os.path.lexists(top) and is_link_path(top):
             return "The destination library folder is a link or junction."
+        if not os.path.lexists(top):
+            parent = os.path.dirname(top)
+            while parent and parent != os.path.dirname(parent):
+                if os.path.lexists(parent):
+                    if is_link_path(parent):
+                        return "A folder on the way is a link or junction."
+                    break
+                parent = os.path.dirname(parent)
         if lib.classify(rel[-1], category) not in DELETABLE_KINDS:
             return "That destination file type is not a recording, clip or screenshot."
         current = top
@@ -586,8 +637,11 @@ class Manifest:
             storage.write_failed("the Library undo list", self.path, e)
 
     def add(self, records: list[dict]) -> None:
-        if records:
-            self._save(self.load() + records)
+        if not records:
+            return
+        replaced = {_norm(r["pending"]) for r in records if isinstance(r, dict) and r.get("pending")}
+        kept = [m for m in self.load() if _norm(m["pending"]) not in replaced]
+        self._save(kept + list(records))
 
     def remove(self, pending_paths: Iterable[str]) -> None:
         gone = {_norm(p) for p in pending_paths}
@@ -595,10 +649,24 @@ class Manifest:
 
     def lookup(self, pending_path: str) -> dict | None:
         key = _norm(pending_path)
-        for move in self.load():
+        for move in reversed(self.load()):
             if _norm(move["pending"]) == key:
                 return move
         return None
+
+    def lookup_map(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for move in self.load():
+            out[_norm(move["pending"])] = move
+        return out
+
+    def prune_missing(self) -> int:
+        moves = self.load()
+        kept = [m for m in moves if os.path.lexists(m["pending"])]
+        removed = len(moves) - len(kept)
+        if removed:
+            self._save(kept)
+        return removed
 
     def batch(self, batch_id: str) -> list[dict]:
         return [m for m in self.load() if m.get("batch") == batch_id]
@@ -650,15 +718,23 @@ def permanent_deleter() -> Callable[[PlanItem], dict]:
 
 def restore_mover(guard: Guard, manifest: Manifest) -> Callable[[PlanItem], dict]:
     """Put files from PendingDeletion back where they came from (the manifest), or, for files
-    MSR moved itself, into Processed (video/images) or Recorded (.ts and partial files)."""
+    MSR moved itself, into Processed (videos), Clips (screenshots), or Recorded (.ts/partials)."""
+    index = manifest.lookup_map()
+
     def move(item: PlanItem) -> dict:
-        entry = manifest.lookup(item.path)
+        entry = index.get(_norm(item.path))
         if entry:
             dest, mtime = entry["original"], entry.get("mtime")
         else:
-            raw = item.kind in ("raw", "partial") or os.path.splitext(item.path)[1].lower() == ".ts"
-            category = "recorded" if raw else "processed"
-            top = guard.tops.get(category) or os.path.join(guard.library.streams_dir, category.capitalize())
+            ext = os.path.splitext(item.path)[1].lower()
+            raw = item.kind in ("raw", "partial") or ext == ".ts"
+            is_image = item.kind == "screenshot" or ext in lib.IMAGE_EXT
+            if raw:
+                top = guard.tops.get("recorded") or os.path.join(guard.library.streams_dir, "Recorded")
+            elif is_image:
+                top = guard.tops.get("clips") or guard.library.clips_top or os.path.join(guard.library.streams_dir, "Clips")
+            else:
+                top = guard.tops.get("processed") or os.path.join(guard.library.streams_dir, "Processed")
             dest, mtime = os.path.join(top, *item.rel), None
         problem = guard.check_destination(dest)
         if problem:
@@ -729,7 +805,8 @@ def recycle_deleter() -> Callable[[PlanItem], dict]:
                         ("pTo", ctypes.c_wchar_p), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wintypes.BOOL),
                         ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_wchar_p)]
         FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 0x4, 0x10, 0x40, 0x400
-        buffer = ctypes.create_unicode_buffer(_shfileop_buffer(item.path), len(item.path) + 8)
+        raw_buf = _shfileop_buffer(item.path)
+        buffer = ctypes.create_unicode_buffer(raw_buf, len(raw_buf) + 1)
         op = SHFILEOPSTRUCTW()
         op.wFunc = FO_DELETE
         op.pFrom = ctypes.cast(buffer, ctypes.c_wchar_p)
@@ -795,16 +872,21 @@ def execute(plan: Plan, guard: Guard, deleter: Callable[[PlanItem], dict] | None
     log.write(event="start", batch=result.batch, action=plan.action, files=plan.files, folders=plan.folders,
               bytes=plan.bytes, channels=plan.channels)
     guard.refresh_busy()
+    last_busy_refresh = time.monotonic()
     items = list(plan.items)
     if plan.action == ACTION_RMDIR:
         items.sort(key=lambda i: len(i.rel), reverse=True)  # deepest first
     pending_records: list[dict] = []
-    restored: list[str] = []
+    removed_pending: list[str] = []
     try:
         for item in items:
             if item.role != "sidecar" and cancel is not None and cancel.is_set():
                 result.cancelled = True
                 break
+            now_mono = time.monotonic()
+            if now_mono - last_busy_refresh >= 1.0:
+                guard.refresh_busy()
+                last_busy_refresh = now_mono
             if plan.action == ACTION_RMDIR:
                 reason = guard.check_dir(item.path)
             else:
@@ -832,15 +914,17 @@ def execute(plan: Plan, guard: Guard, deleter: Callable[[PlanItem], dict] | None
                           "mtime": item.mtime, "size": item.size, "time": time.time()}
                 pending_records.append(record)
                 result.moves.append(record)
-            if plan.action == ACTION_RESTORE:
-                restored.append(item.path)
+            if plan.action == ACTION_RESTORE or (
+                plan.action in (ACTION_PERMANENT, ACTION_TRASH) and item.category == "pending"
+            ):
+                removed_pending.append(item.path)
             if progress is not None:
                 progress(result.done, result.total, result.bytes)
     finally:
         if manifest is not None:
             manifest.add(pending_records)
-            if restored:
-                manifest.remove(restored)
+            if removed_pending:
+                manifest.remove(removed_pending)
         result.finished = time.time()
         log.write(event="end", batch=result.batch, action=plan.action, done=result.done, failed=len(result.failed),
                   bytes=result.bytes, cancelled=result.cancelled)

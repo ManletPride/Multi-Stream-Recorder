@@ -454,7 +454,7 @@ def _find_clip_keyframe(ffmpeg_path, raw_file, clip_seconds, duration, logger, t
             raw_file,
         ]
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **no_window_kwargs())
+            return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
         except Exception:
             return None
 
@@ -464,7 +464,7 @@ def _find_clip_keyframe(ffmpeg_path, raw_file, clip_seconds, duration, logger, t
             [ffprobe_path, "-v", "error",
              "-show_entries", "format=start_time",
              "-of", "default=noprint_wrappers=1:nokey=1", raw_file],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
             **no_window_kwargs(),
         )
         val = (st.stdout or "").strip()
@@ -606,7 +606,7 @@ def create_clip(raw_file, output_file, clip_seconds, ffmpeg_path, logger, timeou
 
     def _run(cmd):
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **no_window_kwargs())
+            return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
         except subprocess.TimeoutExpired:
             return "timeout"
         except FileNotFoundError:
@@ -755,7 +755,7 @@ def create_screenshot(raw_file, output_file, ffmpeg_path, logger, offset_seconds
         ]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **no_window_kwargs())
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
         except subprocess.TimeoutExpired:
             return False, "ffmpeg timed out"
         except FileNotFoundError:
@@ -1048,7 +1048,7 @@ def _probe_stream_info_thread(raw_file, stream_info_ref, ffmpeg_path, logger, mi
         result = _sp.run(
             [ffprobe, "-v", "quiet", "-print_format", "json",
              "-show_streams", "-show_format", "-select_streams", "v:0", raw_file],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             **no_window_kwargs(),
         )
         data = _json.loads(result.stdout)
@@ -1112,7 +1112,7 @@ def _watch_resolution_change_thread(raw_file, resolution_change_ref, ffmpeg_path
             if extra_args:
                 cmd.extend(extra_args)
             cmd.append(raw_file)
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10, **no_window_kwargs())
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **no_window_kwargs())
             data = _json.loads(result.stdout)
             streams = data.get("streams", [])
             if not streams:
@@ -1619,6 +1619,8 @@ def _run_remux_cmd(ffmpeg_cmd, ffmpeg_path, raw_file, mp4_file, logger, timeout,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         **popen_kwargs,
     )
 
@@ -1910,7 +1912,7 @@ def remux_to_mp4(raw_file, mp4_file, ffmpeg_path, logger, timeout=600,
     try:
         probe = subprocess.run(
             [ffmpeg_path, "-i", raw_file, "-hide_banner"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             **no_window_kwargs()
         )
         if "timed_id3" in probe.stderr.lower():
@@ -2147,7 +2149,7 @@ def _log_audio_track(mp4_file, ffmpeg_path, platform, logger):
             mp4_file,
         ]
         probe_result = subprocess.run(
-            probe_cmd, capture_output=True, text=True, timeout=30,
+            probe_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             **no_window_kwargs()
         )
         if probe_result.returncode == 0:
@@ -2223,7 +2225,7 @@ def finalize_recording_group(parts, group_base_name, processed_path, pending_dir
             "-i", list_file, "-c", "copy", merge_tmp,
         ]
         result = subprocess.run(
-            concat_cmd, capture_output=True, text=True, timeout=ffmpeg_timeout,
+            concat_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=ffmpeg_timeout,
             **no_window_kwargs()
         )
 
@@ -2986,6 +2988,8 @@ def record_worker(args):
                     stdout=subprocess.DEVNULL,  # never read: a full pipe would block the capture
                     stderr=subprocess.PIPE,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     bufsize=1,
                     **no_window_kwargs(),
                 )
@@ -3363,6 +3367,8 @@ def record_worker(args):
                         stdout=subprocess.DEVNULL,  # never read: a full pipe would block the capture
                         stderr=subprocess.PIPE,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         bufsize=1,
                         **no_window_kwargs(),
                     )

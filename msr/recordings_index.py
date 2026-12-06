@@ -140,34 +140,59 @@ def list_recordings(folders: dict, cancel: threading.Event | None = None) -> lis
     return out
 
 
+def _dir_key(path: str) -> tuple | str | None:
+    """Return a cycle-detection key for a plain directory, or None for links/junctions/errors."""
+    try:
+        if os.path.islink(path):
+            return None
+        st = os.lstat(path)
+        if getattr(st, "st_file_attributes", 0) & lib._REPARSE_POINT:
+            return None
+        if st.st_ino:
+            return (st.st_dev, st.st_ino)
+        return os.path.normcase(os.path.abspath(path))
+    except OSError:
+        return None
+
+
 def _list_one(out, seen, top: str, raw: bool, cancel) -> None:
-    stack = [top]
+    top_key = _dir_key(top)
+    if top_key is None:
+        return
+    seen_dirs = {top_key}
+    stack: list[tuple[str, int]] = [(top, 0)]
     while stack:
         if cancel is not None and cancel.is_set():
             return
-        folder = stack.pop()
+        folder, depth = stack.pop()
         try:
-            entries = list(os.scandir(folder))
+            with os.scandir(folder) as it:
+                for e in it:
+                    if cancel is not None and cancel.is_set():
+                        return
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        if lib._is_link(e, st):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            if depth < lib.MAX_DEPTH:
+                                dkey = (st.st_dev, st.st_ino) if st.st_ino else os.path.normcase(os.path.abspath(e.path))
+                                if dkey not in seen_dirs:
+                                    seen_dirs.add(dkey)
+                                    stack.append((e.path, depth + 1))
+                            continue
+                        low = e.name.lower()
+                        if low.endswith(lib.PARTIAL_SUFFIXES) or os.path.splitext(low)[1] not in lib.VIDEO_EXT:
+                            continue
+                    except OSError:
+                        continue
+                    key = os.path.normcase(os.path.abspath(e.path))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append(make_recording(e.path, st.st_size, st.st_mtime, raw))
         except OSError:
             continue
-        for e in entries:
-            try:
-                if e.is_symlink():
-                    continue
-                if e.is_dir(follow_symlinks=False):
-                    stack.append(e.path)
-                    continue
-                low = e.name.lower()
-                if low.endswith(lib.PARTIAL_SUFFIXES) or os.path.splitext(low)[1] not in lib.VIDEO_EXT:
-                    continue
-                st = e.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            key = os.path.normcase(os.path.abspath(e.path))
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(make_recording(e.path, st.st_size, st.st_mtime, raw))
 
 
 def list_clips(folder: str | list | None, cancel: threading.Event | None = None) -> list[ClipRef]:
@@ -176,33 +201,53 @@ def list_clips(folder: str | list | None, cancel: threading.Event | None = None)
     folders = _folder_list(folder)
     if not folders:
         return out
-    # Walk the first existing folder; further variants are separate trees, so walk each.
-    stack = [f for f in folders if f and os.path.isdir(f)]
+    seen: set[str] = set()
+    seen_dirs: set = set()
+    stack: list[tuple[str, int]] = []
+    for f in folders:
+        if not f or not os.path.isdir(f):
+            continue
+        dkey = _dir_key(f)
+        if dkey is None or dkey in seen_dirs:
+            continue
+        seen_dirs.add(dkey)
+        stack.append((f, 0))
     while stack:
         if cancel is not None and cancel.is_set():
             break
+        cur, depth = stack.pop()
         try:
-            entries = list(os.scandir(stack.pop()))
+            with os.scandir(cur) as it:
+                for e in it:
+                    if cancel is not None and cancel.is_set():
+                        return out
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        if lib._is_link(e, st):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            if depth < lib.MAX_DEPTH:
+                                dkey = (st.st_dev, st.st_ino) if st.st_ino else os.path.normcase(os.path.abspath(e.path))
+                                if dkey not in seen_dirs:
+                                    seen_dirs.add(dkey)
+                                    stack.append((e.path, depth + 1))
+                            continue
+                        low = e.name.lower()
+                        if low.endswith(lib.PARTIAL_SUFFIXES) or ".part." in low or os.path.splitext(low)[1] not in lib.VIDEO_EXT:
+                            continue
+                        key = os.path.normcase(os.path.abspath(e.path))
+                        if key in seen:
+                            continue
+                        link = core.read_clip_link(e.path)
+                        if link is None:
+                            continue
+                    except OSError:
+                        continue
+                    seen.add(key)
+                    out.append(ClipRef(e.path, e.name, st.st_size, st.st_mtime, link["stem"], link["source_name"],
+                                       link["in"], link["out"], link["guessed"]))
         except OSError:
             continue
-        for e in entries:
-            try:
-                if e.is_symlink():
-                    continue
-                if e.is_dir(follow_symlinks=False):
-                    stack.append(e.path)
-                    continue
-                low = e.name.lower()
-                if low.endswith(lib.PARTIAL_SUFFIXES) or ".part." in low or os.path.splitext(low)[1] not in lib.VIDEO_EXT:
-                    continue
-                link = core.read_clip_link(e.path)
-                if link is None:
-                    continue
-                st = e.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            out.append(ClipRef(e.path, e.name, st.st_size, st.st_mtime, link["stem"], link["source_name"],
-                               link["in"], link["out"], link["guessed"]))
     return out
 
 

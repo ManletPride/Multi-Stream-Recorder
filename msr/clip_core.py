@@ -172,33 +172,53 @@ def _assess_pts(windows: list[list[int]]) -> dict | None:
     earlier window to a later one — is a mid-file PCR reset: ``continuous``
     is false and ``elapsed`` is None, because last−first is then not how long
     the file is. A large *forward* step between windows is the unread gap, not
-    a reset. None when the ends have no timestamps.
+    a reset. Unwraps across consecutive windows so recordings longer than
+    half the 33-bit PTS period (~13h 15m) stay continuous. None when the ends
+    have no timestamps.
     """
     if not windows or not windows[0] or not windows[-1]:
         return None
     ref = windows[0][0]
     continuous = True
-    high = None
-    for window in windows:
+    high_raw = None
+    high_unwrapped = None
+    first = None
+    last = None
+    for idx, window in enumerate(windows):
         if not window:
             continue
-        prev = None
+        prev_raw = None
+        prev_unwrapped = None
+        win_min = None
+        win_max = None
         for p in window:
-            if prev is not None:
-                step = _tick_step(p, prev)
+            if prev_raw is not None:
+                step = _tick_step(p, prev_raw)
                 if step < -_RESET_BEHIND or step > _RESET_AHEAD:
                     continuous = False
-            elif high is not None and _tick_step(p, high) < -_RESET_BEHIND:
-                continuous = False
-            prev = p
-            if high is None or _tick_step(p, high) > 0:
-                high = p
-    first = min(_tick_step(p, ref) for p in windows[0])
-    last = max(_tick_step(p, ref) for p in windows[-1])
-    elapsed = (last - first) / 90000.0 if continuous and last >= first else None
+                u = prev_unwrapped + step
+            elif high_raw is None:
+                u = 0
+            else:
+                step = _tick_step(p, high_raw)
+                if step < -_RESET_BEHIND:
+                    continuous = False
+                u = high_unwrapped + step
+            prev_raw, prev_unwrapped = p, u
+            if high_unwrapped is None or u > high_unwrapped:
+                high_raw, high_unwrapped = p, u
+            if win_min is None or u < win_min:
+                win_min = u
+            if win_max is None or u > win_max:
+                win_max = u
+        if idx == 0:
+            first = win_min
+        if idx == len(windows) - 1:
+            last = win_max
+    elapsed = (last - first) / 90000.0 if continuous and first is not None and last is not None and last >= first else None
     return {
-        "first": (ref + first) / 90000.0,
-        "last": (ref + last) / 90000.0,
+        "first": (ref + (first or 0)) / 90000.0,
+        "last": (ref + (last or 0)) / 90000.0,
         "elapsed": elapsed,
         "continuous": elapsed is not None,
     }
@@ -223,22 +243,13 @@ def ts_timeline(path: str, samples: int = _TIMELINE_SAMPLES) -> dict | None:
 
 
 def ts_length(path: str) -> float | None:
-    """Seconds from the first to the last timestamp of an MPEG-TS, read from both ends of the
-    file (fast on a 20 GB recording, works while it grows). None when none are found."""
-    with open(path, "rb") as f:   # shared read: the recorder keeps writing
-        head = f.read(_SCAN)
-        size = os.fstat(f.fileno()).st_size
-        f.seek(max(0, size - _SCAN))
-        tail = f.read(_SCAN)
-    heads = list(_pts_values(head))
-    lasts = list(_pts_values(tail))
-    if not heads or not lasts:
+    """Seconds from the first to the last timestamp of an MPEG-TS, read from sampled windows
+    (fast on a 20 GB recording, works while it grows and across 13.25h+ PTS wraps). None when
+    no continuous timestamp span is found."""
+    clock = ts_timeline(path)
+    if clock is None:
         return None
-    ref = heads[0]
-    signed = lambda p: (p - ref + PTS_WRAP // 2) % PTS_WRAP - PTS_WRAP // 2  # noqa: E731 (wrap-safe)
-    first = min(signed(p) for p in heads)
-    last = max(signed(p) for p in lasts)
-    return max(0.0, (last - first) / 90000.0)
+    return clock["elapsed"]
 
 
 def probe_length(path: str, ffprobe: str = "ffprobe") -> float | None:
@@ -257,7 +268,7 @@ def media_length(path: str, ffprobe: str = "ffprobe") -> float | None:
             n = ts_length(path)
         except OSError:
             return None
-        if n is not None:
+        if n is not None and n > 0:
             return n
     return probe_length(path, ffprobe)
 

@@ -436,7 +436,9 @@ class HardeningQuickFixTests(unittest.TestCase):
                 ("Advanced", "ffmpeg_path", "/bin/sh"),
                 ("Clipping", "clips_dir", tmp),
                 ("Paths", "channels_file", os.path.join(tmp, "evil.json")),
+                ("Paths", "cookies_file", os.path.join(tmp, "cookies.txt")),
                 ("Paths", "fallback_dir", tmp),
+                ("Paths", "streams_dir", tmp),
                 ("GUI", "window_state_file", "../escape.json"),
             ):
                 reply = ctl.handle("config_set", {"section": sec, "key": key, "value": val})

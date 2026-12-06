@@ -95,6 +95,7 @@ class BotSession:
     def __init__(self):
         self._client = None
         self._fp = None
+        self._was_connected = False
         self._loop = None
         self._owner = None
         self.username = ""
@@ -127,6 +128,7 @@ class BotSession:
         client = self._client
         self._client = None
         self._fp = None
+        self._was_connected = False
         own_loop = (self._loop is not None and not self._loop.is_closed()
                     and self._owner == threading.get_ident())
         if client is not None and own_loop:
@@ -147,7 +149,9 @@ class BotSession:
         self._prepare_loop()
         fp = settings.credential_fp()
         if self._client is not None and self._fp == fp:
-            return self._client
+            is_conn = getattr(self._client, "is_connected", None)
+            if not (self._was_connected and callable(is_conn) and not is_conn()):
+                return self._client
         self.close()
         self._prepare_loop()
         logging.getLogger("telethon").setLevel(logging.WARNING)
@@ -180,6 +184,8 @@ class BotSession:
             raise AuthRejected("Telegram signed in as a user account. MSR only logs in with a bot token.")
         self._client = client
         self._fp = fp
+        is_conn = getattr(client, "is_connected", None)
+        self._was_connected = bool(callable(is_conn) and is_conn())
         return client
 
     def connect(self, settings, session: str | None) -> str:

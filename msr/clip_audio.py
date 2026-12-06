@@ -211,6 +211,7 @@ class NullSink:
     """No sound device. Writes are accepted at real time only. available stays False, so the
     editor follows the wall clock (nothing is coming out of a speaker)."""
     available = False
+    failed = False
 
     def __init__(self, *, clock=None) -> None:
         self._gate = _RealtimeGate(clock)
@@ -291,11 +292,14 @@ def device_count() -> int:
 class WinMMSink:
     """waveOut with a small ring of buffers. Everything is polled; there is no callback thread."""
     available = True
+    failed = False
 
     def __init__(self) -> None:
         self._mm = ctypes.windll.winmm  # type: ignore[attr-defined]
         self._h = wintypes.HANDLE()
         self._open = False
+        self.available = True
+        self.failed = False
         self._headers: list[tuple[_WaveHdr, ctypes.Array]] = []
         self._lock = threading.Lock()
         self._paused = False
@@ -326,12 +330,14 @@ class WinMMSink:
         return True
 
     def free_buffers(self) -> int:
+        if self.failed or not self._open:
+            return 0
         return sum(1 for hdr, _ in self._headers if hdr.dwFlags & WHDR_DONE or not hdr.dwFlags & 2)
 
     def write(self, data: bytes) -> None:
         """Queue one chunk (up to CHUNK_FRAMES frames). The caller waits for free_buffers() first."""
         with self._lock:
-            if not self._open:
+            if not self._open or self.failed:
                 return
             for hdr, buf in self._headers:
                 if hdr.dwFlags & WHDR_DONE or not hdr.dwFlags & 2:  # done, or never prepared (WHDR_PREPARED = 2)
@@ -341,8 +347,18 @@ class WinMMSink:
                     ctypes.memmove(buf, data, n)
                     hdr.dwBufferLength = n
                     hdr.dwFlags = 0
-                    self._mm.waveOutPrepareHeader(self._h, ctypes.byref(hdr), ctypes.sizeof(hdr))
-                    self._mm.waveOutWrite(self._h, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                    if self._mm.waveOutPrepareHeader(self._h, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
+                        hdr.dwFlags = WHDR_DONE
+                        self.failed = True
+                        self.available = False
+                        return
+                    if self._mm.waveOutWrite(self._h, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
+                        if hdr.dwFlags & 2:
+                            self._mm.waveOutUnprepareHeader(self._h, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                        hdr.dwFlags = WHDR_DONE
+                        self.failed = True
+                        self.available = False
+                        return
                     self._submitted += n // BYTES_PER_FRAME
                     return
 
@@ -475,6 +491,7 @@ class PipeSink:
         self._tail_pause_mark = None
         self._lock = threading.Lock()
         self.available = True
+        self.failed = False
 
     def open(self) -> bool:
         """Start the first player that stays up and reads PCM. False leaves nothing running."""
@@ -484,6 +501,7 @@ class PipeSink:
             if self._start_process(list(cached)) and self._proc is not None and self._proc.poll() is None:
                 self._argv = list(cached)
                 self.available = True
+                self.failed = False
                 return True
             self._kill_proc()
             self._close_fds()
@@ -509,6 +527,7 @@ class PipeSink:
                     if use_cache:
                         PipeSink._verified_argv = list(argv)
                     self.available = True
+                    self.failed = False
                     return True
                 self._kill_proc()
                 self._close_fds()
@@ -548,6 +567,8 @@ class PipeSink:
     def _give_up(self) -> None:
         """The player is not taking audio. Drop it so the picture can follow the wall clock."""
         self.available = False
+        self.failed = True
+        self._wake.set()
         self._kill_proc()
 
     def _stalled(self) -> bool:
@@ -611,6 +632,8 @@ class PipeSink:
         proc = self._proc
         if proc is None or proc.poll() is not None:
             self.available = False
+            self.failed = True
+            self._wake.set()
             return 0
         unread = _pipe_unread(self._r) if self._r is not None else 0
         room = self._pipe_cap - unread
@@ -638,10 +661,14 @@ class PipeSink:
             except OSError:
                 if epoch == self._epoch:
                     self.available = False
+                    self.failed = True
+                    self._wake.set()
                 return
             if n <= 0:
                 if epoch == self._epoch:
                     self.available = False
+                    self.failed = True
+                    self._wake.set()
                 return
             view = view[n:]
             armed = False
@@ -689,6 +716,8 @@ class PipeSink:
                     self._last_heard = written
                     return written
                 self.available = False
+                self.failed = True
+                self._wake.set()
                 return self._last_heard
             heard = max(0, written - self._unread_frames() - self._latency_frames)
             if self._input_closed and self._unread_frames() == 0:
@@ -706,6 +735,7 @@ class PipeSink:
             os.kill(proc.pid, signal.SIGSTOP)
         except OSError:
             self.available = False
+            self.failed = True
             return
         self._paused = True
 
@@ -718,6 +748,7 @@ class PipeSink:
             os.kill(proc.pid, signal.SIGCONT)
         except OSError:
             self.available = False
+            self.failed = True
 
     def reset(self) -> None:
         """Drop queued audio and start a fresh player. A player that has not been fed is kept."""
@@ -734,6 +765,10 @@ class PipeSink:
                 self._kill_proc()
                 self._close_fds()
                 self.available = False
+                self.failed = True
+            else:
+                self.available = True
+                self.failed = False
 
     def drained(self) -> bool:
         if not self.available:
@@ -1011,9 +1046,11 @@ class AudioPlayer:
                 pending += data
                 if len(pending) < size:
                     continue
-                self._offer(sink, gen, pending)
+                if not self._offer(sink, gen, pending):
+                    pending = b""
+                    break
                 pending = b""
-            if pending and gen == self._generation:
+            if pending and gen == self._generation and not getattr(sink, "failed", False):
                 self._offer(sink, gen, pending + bytes(size - len(pending)))
         except Exception:
             pass
@@ -1030,8 +1067,12 @@ class AudioPlayer:
                         pass
                 self._ended.set()
 
-    def _offer(self, sink, gen: int, chunk: bytes) -> None:
+    def _offer(self, sink, gen: int, chunk: bytes) -> bool:
         while gen == self._generation and sink.free_buffers() <= 0:
+            if getattr(sink, "failed", False):
+                return False
             time.sleep(0.004)
-        if gen == self._generation:
-            sink.write(apply_gain(chunk, self._sample_gain()))
+        if gen != self._generation or getattr(sink, "failed", False):
+            return False
+        sink.write(apply_gain(chunk, self._sample_gain()))
+        return not getattr(sink, "failed", False)
