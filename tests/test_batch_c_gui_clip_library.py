@@ -345,8 +345,12 @@ class LibraryActionsBatchCTests(unittest.TestCase):
             return state["now"]
 
         guard = act.Guard(self.roots, data_dir=str(self.data), busy=busy_fn)
-        recs = lib.scan_library(self.roots, collect_files=True).files
+        recs = sorted(
+            lib.scan_library(self.roots, collect_files=True).files,
+            key=lambda r: (r.platform, r.channel),
+        )
         plan = act.build_plan(guard, recs, act.ACTION_PERMANENT)
+        self.assertEqual([i.platform for i in plan.items], ["kick", "twitch"])
 
         def fake_delete(item):
             # After deleting the first item, bob goes live and clock advances >1s.
