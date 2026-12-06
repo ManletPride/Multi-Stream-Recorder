@@ -1,5 +1,30 @@
 # Changelog
 
+## v3.3.1 (2026-12-05)
+
+Release notes: [docs/release_notes/RELEASE_NOTES_v3.3.1.md](docs/release_notes/RELEASE_NOTES_v3.3.1.md).
+
+### Fixed — Multi-Day Reliability
+- **Kick & Twitch push stability (`msr/presence.py`, `msr/twitch_push.py`):** Hardened Kick Pusher and Twitch EventSub reconnection loops across multi-day runs, including clean `session_reconnect` WebSocket handoff, bounded backoff on transient failures, and proper cleanup of stale subscriptions.
+- **Poller & status deduplication (`msr/poller.py`, `msr/agent_status.py`, `msr/control.py`):** Coalesced unchanged status snapshots and prevented redundant status chatter during long sessions.
+- **Scheduled `PendingDeletion` purge & manager lifecycle (`msr/recorder.py`, `msr/gui.py`, `msr/health_ui.py`, `msr/preview_strip.py`):** Ensured `PendingDeletion` purges run periodically during multi-day uptime instead of only at startup, tightened `multiprocessing.Manager` lifecycle cleanup, and bounded preview/cache memory growth.
+
+### Fixed — Safety & Recording Reliability
+- **Fallback recovery safety (`msr/recorder.py`):** Mid-session fallback return now remuxes only the `.ts` files actually moved back from fallback (`_plan_fallback_ts_cleanup`), never invoking startup cleanup (`remove_stale_remux_parts`) on active recordings, and forwards `remux_sem` so startup remuxes respect the 2-remux concurrency cap.
+- **Cleaner & supervisor races (`msr/recorder.py`):** Case-folded `BackgroundCleaner` busy directories and checked both `recorded_base` and layout paths for leftovers; re-drained `status_queue` before classifying clean (`code == 0`) worker exits; coordinated `stop_channel()`, `_stop_processes()`, and `_supervise_channel()` under `_spawn_lock`.
+- **POSIX process-tree kill guard (`msr/util.py`):** `_kill_process_tree_fallback` now checks `pgid != os.getpgrp()` before calling `os.killpg()`, preventing a fallback kill from signalling MSR's own process group.
+- **Child subprocess UTF-8 decoding (`msr/worker.py`, `msr/platforms.py`):** Added `encoding="utf-8", errors="replace"` to all `text=True` `subprocess.Popen` / `subprocess.run` calls so non-UTF-8 stream titles or tool output cannot crash workers.
+
+### Fixed — Security, Control & Telegram
+- **Clearing encrypted secrets in Options (`msr/options_panel.py`):** Clearing an encrypted secret (`SECRET_KEYS` stored as `*_box` / `*_dpapi` with empty plaintext) now reaches `apply_setting()` and properly deletes the stored secret.
+- **Remote control & updater hardening (`msr/control.py`, `msr/update.py`, `msr/apply_update.py`, `msr/gui.py`, `Multi-Stream-Recorder.py`):** Blocked remote `config set` edits to `Paths.streams_dir` and `Paths.cookies_file`; stopped active recording before `git pull --ff-only` updates; validated every HTTP redirect hop before following during zipball downloads; hardened `pid_alive()` with 64-bit Win32 handle prototypes and Linux `/proc/<pid>/stat` zombie detection; released the single-instance lock before relaunching after an update.
+- **Telegram uploader resilience (`msr/telegram_upload.py`, `msr/telegram_api.py`):** Prevented tight retry loops on per-channel `DestinationRejected` topic errors; reconnected dropped Telethon sessions (`is_connected()`); closed the transport on the owning thread on auth/send errors and shutdown; included `storage.fallback_root()` in the uploader path allowlist; cleaned up temporary split-part directories on failure.
+
+### Fixed — GUI, Clip Editor & Library
+- **GUI timer resilience (`msr/gui.py`, `msr/roster_panel.py`, `msr/status_panel.py`):** Wrapped `refresh_status()`, `refresh_logs()`, `_periodic_cookie_check()`, and `_refresh_io_meter()` in `try/except/finally` so a transient exception cannot stall periodic updates (while stopping cleanly on `tk.TclError`), snapshotted `status_dict` before iterating, and guarded `tray_icon.title` writes.
+- **Clip Editor 13.25h+ PTS wrap & dead audio sinks (`msr/clip_core.py`, `msr/clip_audio.py`, `msr/clip_editor.py`):** Unwrapped MPEG-TS PTS across sampled windows so recordings longer than half the 33-bit PTS period (~13h 15m) report the true duration, with `media_length()` falling back to `ffprobe` on `<= 0`; checked `WinMMSink` return codes and flagged dead `WinMMSink` / `PipeSink` instances so `AudioPlayer` exits and reaps `ffmpeg` instead of spinning; bound `<Destroy>` for idempotent cleanup and fixed EOF detection when audio is unavailable.
+- **Library Manifest, Restore, Recycle Bin & Guard (`msr/library_actions.py`, `msr/library_manage.py`, `msr/recordings_index.py`):** Deduplicated `Manifest.add()`, switched `lookup()` to newest-first with one-shot `lookup_map()` indexing and `prune_missing()`, and pruned deleted/trashed `PendingDeletion` entries; allowed restoring when `Processed` / `Recorded` / `Clips` top-level folders do not yet exist and routed manifest-less images to `Clips`; fixed Windows Recycle Bin Unicode buffer sizing for relative paths and checked every drive separately; added subdirectory prefix matching, `_unknown_busy` directory protection, and throttled mid-batch busy refreshes to `Guard`; hardened `recordings_index.py` against reparse-point loops, enforced `MAX_DEPTH`, deduplicated `list_clips()`, and checked cancellation inside entry loops.
+
 ## v3.3.0 (2026-11-23)
 
 Release notes: [docs/release_notes/RELEASE_NOTES_v3.3.0.md](docs/release_notes/RELEASE_NOTES_v3.3.0.md).

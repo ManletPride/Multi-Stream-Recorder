@@ -4,7 +4,7 @@ A Windows-first desktop app (Python + Tkinter, also supporting Linux and macOS) 
 
 Supported: **Kick**, **Twitch**, **YouTube**, **Rumble**, **TikTok**, and custom URLs (any site yt-dlp supports, or a direct `.m3u8`).
 
-This README describes **v3.3.0**.
+This README describes **v3.3.1**.
 
 ![Status tab: five channels recording at once](screenshots/main.png)
 
@@ -28,11 +28,11 @@ This README describes **v3.3.0**.
 
 </details>
 
-## What's new in 3.3.0
+## What's new in 3.3.1
 
-- **Offline channels share one poller.** They are checked in-process, and a recording worker starts only when a channel goes live. Signed-in Twitch checks are batched (up to 100). Kick uses a light HTTP check before streamlink. When Kick or Twitch push is connected, that fallback check waits at least 10 minutes.
-- **A saved secret stays tied to its field.** Linux and macOS still use the 3.2.0 cipher (an HMAC-SHA256 keystream and MAC). The MAC now includes the setting name, so one field's blob cannot be pasted into another. Windows DPAPI takes the same context as optional entropy. A blob from 3.2.0 still opens, and is rewritten in the new form the next time that secret is saved.
-- **Quit asks while a stream is recording.** The smallest window is 1060×620 (it was 1060×720) so it fits a 1080p laptop at 150% scaling. If ffmpeg is missing, the Status tab shows a banner with **Open Options**.
+- **Multi-day unattended stability.** Kick and Twitch push reconnects handle transient dropouts cleanly (including EventSub `session_reconnect` handoff), duplicate status snapshots are coalesced, `PendingDeletion` purges run on a daily schedule during long sessions, and stale preview/manager state is bounded in memory.
+- **Recording & storage safety.** Mid-session fallback recovery no longer deletes active `.remux_part` files, respects the 2-remux concurrency cap, coordinates stop/spawn under a lock, guards POSIX process-group kills, and decodes child tool output safely as UTF-8.
+- **Security, Telegram & Clip Editor fixes.** Encrypted secrets can be cleared cleanly from Options, remote `config set` blocks `Paths.streams_dir` and `Paths.cookies_file`, updater downloads validate every redirect hop, Telegram upload handles dropped sessions and per-channel topic errors without tight retry loops, and Clip Editor handles 13.25h+ MPEG-TS PTS wraps and dead audio sinks cleanly.
 
 Earlier versions: [CHANGELOG.md](CHANGELOG.md) and [docs/release_notes/](docs/release_notes/).
 
