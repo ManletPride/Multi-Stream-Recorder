@@ -1,5 +1,25 @@
 # Changelog
 
+## v3.4.0 (2026-12-25)
+
+Release notes: [docs/release_notes/RELEASE_NOTES_v3.4.0.md](docs/release_notes/RELEASE_NOTES_v3.4.0.md).
+
+### Added
+- **External go-live push alerts — PushWake (`msr/push_wake.py`, `msr/options_panel.py`, `msr/config.py`, `msr/recorder.py`):** Opt-in outbound HTTPS SSE listener for a private `ntfy` topic (off by default) that wakes enabled, watched channels on incoming alerts with per-channel cooldowns, deduplication, stale-message rejection, bounded line sizes, encrypted secret storage (`topic_url`, `token`), and log/history/worker redaction.
+- **Automatic YouTube WebSub push setup (`msr/yt_websub.py`, `msr/yt_websub_dialog.py`, `workers/yt-websub/`):** Opt-in setup wizard offering automatic Cloudflare Worker deployment (using a one-time API token never saved to disk) or manual `workers.dev` URL verification, `@handle` → `UC...` channel ID caching (`yt_websub_state.json`), and automatic 4-day subscription lease renewal.
+
+### Improved
+- **Lightweight YouTube & TikTok live checks (`msr/platforms.py`, `msr/poller.py`, `msr/worker.py`):** YouTube checks parse `ytInitialPlayerResponse` from a single gzip HTTP request with scheduled countdown backoff (`is_upcoming`) and HTTP 429 backoff; TikTok queries `/api-live/user/room` before spawning `yt-dlp`; Kick worker checks prefer the lightweight HTTP probe before `streamlink`.
+- **Custom URL polling & go-live handoff (`msr/platforms.py`, `msr/poller.py`, `msr/recorder.py`, `msr/worker.py`):** Downgraded routine `yt-dlp` check command/returncode/offline logs to `DEBUG`, classified `private` / `away` / `offline` stderr states so `private` and `away` rooms skip the 15 s fast reconnect grace period, and passed the poller's fresh go-live probe (`format_urls`, resolved URL, title) into the spawned worker to eliminate the duplicate `yt-dlp --dump-json` call.
+- **Kick ended-stream handling (`msr/platforms.py`, `msr/worker.py`):** Tightened `streamlink` retries (`--retry-streams 5 --retry-max 2`), detected `"no playable streams found"` in stderr to confirm offline status, skipped the redundant Kick fallback retry and 60 s error sleep, and handed idle channels cleanly back to the poller.
+- **Idle CPU, IPC & UI responsiveness (`msr/control.py`, `msr/control_exec.py`, `msr/logbridge.py`, `msr/agent_status.py`, `msr/status_panel.py`, `msr/bottom_bar.py`, `msr/gui.py`, `msr/telegram_upload.py`, `msr/clip_editor.py`):** Switched to single-RPC `status_dict.copy()` snapshots, reduced duplicate `channel_rows` / `health()` disk checks, added idle backoff to `TkPump` (250 ms) and `Telegram` uploader (15 s) and immediate wake on `LogBridge.stop()` / `SerialExecutor.close()`, cached status-panel notice/meter signatures, raised tray-dock watch polling to 5 s, and debounced Clip Editor scrub grabs with `after(20)`.
+
+### Fixed
+- **Linux multi-monitor & Wayland dialog placement (`msr/dialogs.py`):** Added cached `xrandr --listmonitors` per-monitor work-area lookup on Linux (replacing the combined multi-monitor `winfo_screenwidth()` fallback) and, on Wayland/XWayland with a visible parent window, clamped dialog sizes to the parent's monitor and centered over the parent instead of replaying stale `+X+Y` offsets from wider monitors that placed the DVR/Clip Editor off-screen.
+- **Chaturbate HLS `End of file` log spam & capture tool labels (`msr/platforms.py`, `msr/worker.py`):** Added `-http_persistent 0` to every input in `build_recording_command_ffmpeg_merge()` so CDN idle keep-alive closes stop flooding stderr, added `'error reading http response: end of file'` to `BENIGN_ERROR_PATTERNS`, introduced `_capture_tool_name()` so `monitor_recording_process()` labels direct `ffmpeg` and Kick `streamlink` captures accurately instead of `[yt-dlp]`.
+- **Segment stitching & metadata accuracy (`msr/worker.py`, `msr/recorder.py`, `msr/agent_status.py`):** Verified video/audio stream signatures before lossless stream-copy concatenation (keeping incompatible or oversized parts separate), scaled stitch timeouts by combined size, recorded probed durations in `.meta.json` (also written by `BackgroundCleaner`), and replaced superseded part entries in `Tracker` on stitch events.
+- **Twitch EventSub & Kick push reconnect polish (`msr/twitch_push.py`, `msr/recorder.py`):** Waited 15 s (`DIRTY_DROP_RECONNECT_DELAY`) after a dirty EventSub drop with active subscriptions so Twitch reaps the prior session's quota before re-subscribing (avoiding 429 churn), handled >10-channel reconnect summaries and 0-sub 429 socket close/backoff properly, deduped rapid Kick `StreamerIsLive` bursts, silenced noisy `"Websocket connected"` info chatter, ensured `start_channel` registers new channels in `self.channels`, and detached `xdg-open` on POSIX (`msr/util.py`).
+
 ## v3.3.1 (2026-12-05)
 
 Release notes: [docs/release_notes/RELEASE_NOTES_v3.3.1.md](docs/release_notes/RELEASE_NOTES_v3.3.1.md).

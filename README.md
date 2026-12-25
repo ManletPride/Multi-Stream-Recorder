@@ -4,7 +4,7 @@ A Windows-first desktop app (Python + Tkinter, also supporting Linux and macOS) 
 
 Supported: **Kick**, **Twitch**, **YouTube**, **Rumble**, **TikTok**, and custom URLs (any site yt-dlp supports, or a direct `.m3u8`).
 
-This README describes **v3.3.1**.
+This README describes **v3.4.0**.
 
 ![Status tab: five channels recording at once](screenshots/main.png)
 
@@ -28,11 +28,11 @@ This README describes **v3.3.1**.
 
 </details>
 
-## What's new in 3.3.1
+## What's new in 3.4.0
 
-- **Multi-day unattended stability.** Kick and Twitch push reconnects handle transient dropouts cleanly (including EventSub `session_reconnect` handoff), duplicate status snapshots are coalesced, `PendingDeletion` purges run on a daily schedule during long sessions, and stale preview/manager state is bounded in memory.
-- **Recording & storage safety.** Mid-session fallback recovery no longer deletes active `.remux_part` files, respects the 2-remux concurrency cap, coordinates stop/spawn under a lock, guards POSIX process-group kills, and decodes child tool output safely as UTF-8.
-- **Security, Telegram & Clip Editor fixes.** Encrypted secrets can be cleared cleanly from Options, remote `config set` blocks `Paths.streams_dir` and `Paths.cookies_file`, updater downloads validate every redirect hop, Telegram upload handles dropped sessions and per-channel topic errors without tight retry loops, and Clip Editor handles 13.25h+ MPEG-TS PTS wraps and dead audio sinks cleanly.
+- **Opt-in external push alerts (PushWake) & YouTube instant push.** Connect an outbound SSE `ntfy` topic (**Options → External push alerts**) to wake enabled channels immediately when alerts arrive, plus an optional YouTube WebSub Cloudflare Worker setup wizard (automatic deploy or manual paste) that resolves `@handle` IDs and auto-renews leases every 4 days. Both stay off by default.
+- **Faster, quieter polling across platforms.** YouTube uses a lightweight single-request HTML live/scheduled probe with countdown backoff, TikTok checks the live API before falling back to `yt-dlp`, custom URLs reuse the poller's fresh go-live probe and quiet routine offline/private/away logs (skipping fast reconnect polling when a room is in a private show or away), and Kick tightens `streamlink` retries and skips fallback retries when streamlink confirms no playable streams.
+- **Multi-day reliability & dialog fixes.** Safer stream-copy segment stitching (codec/resolution compatibility checks and size-scaled timeouts), probed duration metadata sidecars (including `BackgroundCleaner`), Linux multi-monitor `xrandr` work-area detection and Wayland/XWayland dialog clamping so DVR/Clip Editor windows never open off-screen, Chaturbate `-http_persistent 0` and benign EOF log suppression with accurate capture tool labels, Twitch EventSub 15 s dirty-drop reconnect delay to avoid 429 churn, and lower idle CPU/IPC overhead.
 
 Earlier versions: [CHANGELOG.md](CHANGELOG.md) and [docs/release_notes/](docs/release_notes/).
 
