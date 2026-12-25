@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.4.1 (2026-12-25)
+
+Release notes: [docs/release_notes/RELEASE_NOTES_v3.4.1.md](docs/release_notes/RELEASE_NOTES_v3.4.1.md).
+
+### Fixed
+- **Windows PushWake `stop()` hang (`msr/push_wake.py`):** Read SSE sockets in short `0.5 s` slices (`READ_SLICE_SECONDS`) while tracking the full 90 s deadline, exit immediately returning `b""` once aborted, and skip closing the stream while its reader thread is still alive so `ExternalPushListener.stop()` returns promptly on Windows Winsock.
+- **Python ≤3.12 session cookies dropped (`msr/platforms.py`):** Normalized Netscape `expires == 0` session cookies to `expires = None, discard = True` inside `_load_tiktok_cookiejar()` so Python 3.12 and earlier do not treat them as expired in 1970 and strip them from TikTok `Cookie` headers.
+- **Platform guard on Win32 `work_area()` (`msr/dialogs.py`):** Guarded the `ctypes.windll.user32` monitor lookup with `if sys.platform == "win32":` so non-Windows code paths are cleanly isolated (fixes `test_work_area_uses_linux_xrandr_on_linux` on Windows CI).
+
 ## v3.4.0 (2026-12-25)
 
 Release notes: [docs/release_notes/RELEASE_NOTES_v3.4.0.md](docs/release_notes/RELEASE_NOTES_v3.4.0.md).
