@@ -507,6 +507,50 @@ class ListenerAndTestWakeTests(unittest.TestCase):
         listener.stop()
         self.assertLess(time.monotonic() - t0, 2.0)
 
+    def test_http_sse_stream_readline_retries_timeout_slices_aborts_and_times_out(self):
+        class SliceResp:
+            def __init__(self, events):
+                self._events = list(events)
+
+            def read1(self, _n):
+                ev = self._events.pop(0)
+                if isinstance(ev, BaseException):
+                    raise ev
+                return ev
+
+        def make_stream(events, timeout=5.0):
+            s = object.__new__(pw._HttpSseStream)
+            s._conn = None
+            s._resp = SliceResp(events)
+            s._raw_sock = None
+            s._buf = bytearray()
+            s._eof = False
+            s._closed = False
+            s._read_timeout = timeout
+            s._lock = threading.Lock()
+            return s
+
+        # Retries across short timeout slices and returns complete line.
+        s = make_stream([TimeoutError("slice"), b"data: ok\n"], timeout=5.0)
+        self.assertEqual(s.readline(1024), b"data: ok\n")
+
+        # Returns b"" promptly once abort() closes the stream.
+        s_abort = make_stream([TimeoutError("slice")], timeout=5.0)
+
+        def abort_on_read(_n):
+            s_abort._closed = True
+            raise TimeoutError("slice")
+
+        s_abort._resp.read1 = abort_on_read
+        self.assertEqual(s_abort.readline(1024), b"")
+
+        # Raises TimeoutError once the overall read timeout expires.
+        s_timeout = make_stream([TimeoutError("slice")], timeout=1.0)
+        clock = iter([10.0, 11.5])
+        with mock.patch.object(pw.time, "monotonic", side_effect=lambda: next(clock)):
+            with self.assertRaises(TimeoutError):
+                s_timeout.readline(1024)
+
 
 class SecretsAndSecurityIntegrationTests(unittest.TestCase):
     def setUp(self):

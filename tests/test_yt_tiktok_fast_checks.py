@@ -276,6 +276,43 @@ class LightweightHttpSessionProbeTests(unittest.TestCase):
             self.assertIn("sid_tt=TIKTOK_ONLY", cookie_hdr)
             self.assertNotIn("YT_SECRET", cookie_hdr, "cookies from other domains must never leak to TikTok")
 
+    def test_load_tiktok_cookiejar_normalizes_py312_session_cookie_expires_zero(self):
+        import http.cookiejar
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jar_path = os.path.join(tmp, "cookies.txt")
+            with open(jar_path, "w", encoding="utf-8") as fh:
+                fh.write("# Netscape HTTP Cookie File\n")
+
+            session_cookie = http.cookiejar.Cookie(
+                version=0, name="sid_tt", value="SESSION_VAL", port=None, port_specified=False,
+                domain=".tiktok.com", domain_specified=True, domain_initial_dot=True,
+                path="/", path_specified=True, secure=True, expires=0, discard=False,
+                comment=None, comment_url=None, rest={}, rfc2109=False,
+            )
+            expired_cookie = http.cookiejar.Cookie(
+                version=0, name="old_tok", value="EXPIRED", port=None, port_specified=False,
+                domain=".tiktok.com", domain_specified=True, domain_initial_dot=True,
+                path="/", path_specified=True, secure=True, expires=1, discard=False,
+                comment=None, comment_url=None, rest={}, rfc2109=False,
+            )
+
+            def fake_load(self, _path, ignore_discard=False, ignore_expires=False):
+                self.set_cookie(session_cookie)
+                self.set_cookie(expired_cookie)
+
+            platforms._tiktok_cj_cache.pop(jar_path, None)
+            with mock.patch.object(http.cookiejar.MozillaCookieJar, "load", fake_load):
+                cj = platforms._load_tiktok_cookiejar(jar_path, LOG)
+            platforms._tiktok_cj_cache.pop(jar_path, None)
+
+            self.assertIsNone(session_cookie.expires)
+            self.assertTrue(session_cookie.discard)
+            self.assertEqual(expired_cookie.expires, 1)
+            hdr = platforms._cookie_header_for_url(cj, "https://www.tiktok.com/api-live/user/room/?uniqueId=alice")
+            self.assertIn("sid_tt=SESSION_VAL", hdr)
+            self.assertNotIn("old_tok=EXPIRED", hdr)
+
 
 class PollerYouTubeAndTikTokIntegrationTests(unittest.TestCase):
     def setUp(self):

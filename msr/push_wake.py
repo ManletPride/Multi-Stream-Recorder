@@ -47,6 +47,7 @@ RECONNECT_BASE = 5.0
 RECONNECT_MAX = 300.0
 AUTH_BACKOFF_MIN = 60.0
 READ_TIMEOUT = 90.0          # ntfy sends keepalive every ~45 s
+READ_SLICE_SECONDS = 0.5     # short socket read slice so stop() wakes promptly on Windows
 CONNECT_TIMEOUT = 15.0
 WAKE_COOLDOWN_SECONDS = 30.0
 STALE_MESSAGE_SECONDS = 180.0
@@ -668,6 +669,7 @@ class _HttpSseStream:
         self._buf = bytearray()
         self._eof = False
         self._closed = False
+        self._read_timeout = max(0.1, float(timeout))
         self._lock = threading.Lock()
         try:
             self._conn.request("GET", path, headers=headers)
@@ -678,7 +680,7 @@ class _HttpSseStream:
             if self._raw_sock is None:
                 self._raw_sock = getattr(getattr(getattr(self._resp, "fp", None), "raw", None), "_sock", None)
             if self._raw_sock is not None:
-                self._raw_sock.settimeout(timeout)
+                self._raw_sock.settimeout(min(READ_SLICE_SECONDS, self._read_timeout))
         except Exception:
             self.close()
             raise
@@ -689,6 +691,7 @@ class _HttpSseStream:
         resp = self._resp
         if resp is None or self._closed:
             return b""
+        deadline = time.monotonic() + self._read_timeout
         while True:
             nl = self._buf.find(b"\n")
             if nl >= 0:
@@ -710,7 +713,14 @@ class _HttpSseStream:
                     self._buf.clear()
                     return out
                 return b""
-            chunk = resp.read1(4096)
+            try:
+                chunk = resp.read1(4096)
+            except (TimeoutError, socket.timeout):
+                if self._closed:
+                    return b""
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("SSE read timed out")
+                continue
             if not chunk:
                 self._eof = True
                 if self._buf:
@@ -718,6 +728,7 @@ class _HttpSseStream:
                     self._buf.clear()
                     return out
                 return b""
+            deadline = time.monotonic() + self._read_timeout
             self._buf.extend(chunk)
 
     def abort(self) -> None:
@@ -870,7 +881,7 @@ class ExternalPushListener:
                 pass
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.5)
-        if stream is not None:
+        if stream is not None and (thread is None or not thread.is_alive()):
             try:
                 stream.close()
             except Exception:

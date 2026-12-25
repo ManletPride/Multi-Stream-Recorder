@@ -180,25 +180,26 @@ def _is_wayland() -> bool:
 
 def work_area(win: tk.Misc, x: int = 0, y: int = 0) -> tuple[int, int, int, int]:
     """(left, top, right, bottom) of the usable area of the monitor nearest (x, y)."""
-    try:
-        import ctypes
-        from ctypes import wintypes
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
 
-        class MONITORINFO(ctypes.Structure):
-            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
-                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
 
-        user32 = ctypes.windll.user32
-        user32.MonitorFromPoint.restype = wintypes.HMONITOR
-        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
-        monitor = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)  # nearest
-        info = MONITORINFO()
-        info.cbSize = ctypes.sizeof(MONITORINFO)
-        if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-            r = info.rcWork
-            return r.left, r.top, r.right, r.bottom
-    except Exception:
-        pass
+            user32 = ctypes.windll.user32
+            user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+            monitor = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)  # nearest
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                r = info.rcWork
+                return r.left, r.top, r.right, r.bottom
+        except Exception:
+            pass
     if sys.platform.startswith("linux"):
         area = _linux_work_area(int(x), int(y))
         if area is not None:

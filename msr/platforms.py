@@ -964,6 +964,10 @@ def _load_tiktok_cookiejar(cookies_file, logger):
     cj = http.cookiejar.MozillaCookieJar()
     try:
         cj.load(cookies_file, ignore_discard=True, ignore_expires=True)
+        for cookie in cj:
+            if cookie.expires == 0:
+                cookie.expires = None
+                cookie.discard = True
         if sig is not None:
             _tiktok_cj_cache[cookies_file] = (sig, cj)
     except Exception as e:
