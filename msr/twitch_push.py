@@ -14,6 +14,7 @@ from msr import twitch_eventsub as te
 from msr.deps import HAS_WEBSOCKET
 
 RECONNECT_BASE = 5
+DIRTY_DROP_RECONNECT_DELAY = 15
 RECONNECT_MAX = 600
 FAILURE_LOG_EVERY = 3600
 VALIDATE_EVERY = 3600
@@ -265,6 +266,7 @@ class TwitchPushListener:
                         with self._lock:
                             self._subs.clear()
                     self._healthy = False
+                    had_subs = False
                     try:
                         ws = self._create_ws(url)
                         with self._lock:
@@ -298,6 +300,8 @@ class TwitchPushListener:
                             self._pending_ws = None
                             self._ws_thread = None
                             self._pending_thread = None
+                            if not self._reconnect_url:
+                                had_subs = bool(self._subs)
                         if not self._reconnect_url:
                             if self._healthy and self._dropped_at is None:
                                 self._dropped_at = self.clock()
@@ -309,7 +313,10 @@ class TwitchPushListener:
                     continue
                 if self._healthy:
                     backoff = RECONNECT_BASE
-                if self._stop.wait(backoff):
+                    wait_for = DIRTY_DROP_RECONNECT_DELAY if had_subs else RECONNECT_BASE
+                else:
+                    wait_for = backoff
+                if self._stop.wait(wait_for):
                     break
                 backoff = min(backoff * 2, RECONNECT_MAX)
         finally:

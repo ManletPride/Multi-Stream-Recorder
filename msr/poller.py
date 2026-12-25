@@ -200,6 +200,7 @@ class PollCoordinator:
         self._token_store: _tw.TokenStore | None = None
         self._twitch_batch_in_flight = False
         self._tiktok_webcast_last: dict[str, float] = {}
+        self._live_handoff: dict[str, dict] = {}
         self._is_running = False
 
     @property
@@ -338,6 +339,7 @@ class PollCoordinator:
         self._pool = None
         with self._lock:
             self._slots.clear()
+            self._live_handoff.clear()
             self._twitch_batch_in_flight = False
 
     def add_channel(self, channel_key: str, *, immediate: bool = True) -> bool:
@@ -410,6 +412,18 @@ class PollCoordinator:
     def remove_channel(self, channel_key: str) -> None:
         with self._lock:
             self._slots.pop(channel_key, None)
+            self._live_handoff.pop(channel_key, None)
+
+    def pop_live_handoff(self, key: str, max_age: float = 25.0) -> dict | None:
+        """Consume a fresh go-live probe saved by the poller so the worker can skip
+        repeating the same ``yt-dlp --dump-json`` call."""
+        with self._lock:
+            entry = self._live_handoff.pop(key, None)
+        if not entry:
+            return None
+        if (self._clock() - entry.get("ts", 0.0)) > max_age:
+            return None
+        return entry
 
     def has_idle_channel(self, channel_key: str) -> bool:
         with self._lock:
@@ -751,7 +765,20 @@ class PollCoordinator:
             return self._check_youtube_lightweight(slot, logger, timeout, cookies_file)
 
         if plat == "custom":
-            is_live, title, err, _, _, _ = check_stream_ytdlp(slot.url, logger, timeout, cookies_file)
+            probe_info: dict = {}
+            is_live, title, err, need_impersonate, resolved_url, format_urls = check_stream_ytdlp(
+                slot.url, logger, timeout, cookies_file, info=probe_info,
+            )
+            if is_live and not err:
+                with self._lock:
+                    self._live_handoff[slot.key] = {
+                        "ts": self._clock(),
+                        "title": title,
+                        "need_impersonate": bool(need_impersonate),
+                        "resolved_url": resolved_url,
+                        "format_urls": format_urls,
+                        "check_info": probe_info,
+                    }
             return bool(is_live), title, err, None
 
         if plat == "fishtank":

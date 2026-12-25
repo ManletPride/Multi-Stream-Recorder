@@ -18,11 +18,17 @@ duplicates the palette. The GUI registers its dark/light switch once with
 
 from __future__ import annotations
 
+import os
+import re
+import subprocess
+import sys
+import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
 from msr import themes, wintheme
+from msr.nowindow import no_window_kwargs
 from msr.winstate import format_geometry, parse_geometry
 
 _dark_getter: Callable[[], bool] | None = None
@@ -106,6 +112,72 @@ def apply_title_bar(win: tk.Toplevel, dark: bool | None = None) -> None:
 
 
 # ---------------------------------------------------------------- placement
+_XRANDR_MONITOR_RE = re.compile(r"\b(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)\b")
+_XRANDR_CACHE: tuple[float, list[tuple[int, int, int, int]]] | None = None
+_XRANDR_TTL_S = 5.0
+
+
+def _parse_xrandr_monitors(output: str) -> list[tuple[int, int, int, int]]:
+    """Parse ``xrandr --listmonitors`` output into (left, top, right, bottom) work areas."""
+    rects: list[tuple[int, int, int, int]] = []
+    for line in (output or "").splitlines():
+        m = _XRANDR_MONITOR_RE.search(line)
+        if not m:
+            continue
+        w, h, x, y = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        if w > 0 and h > 0:
+            rects.append((x, y, x + w, max(y + 200, y + h - 40)))
+    return rects
+
+
+def _pick_monitor_area(rects: list[tuple[int, int, int, int]], x: int, y: int) -> tuple[int, int, int, int] | None:
+    """Return the rect containing (x, y), or the nearest rect (like Win32 MONITOR_DEFAULTTONEAREST)."""
+    if not rects:
+        return None
+    for rect in rects:
+        left, top, right, bottom = rect
+        if left <= x < right and top <= y < bottom:
+            return rect
+
+    def dist_sq(rect: tuple[int, int, int, int]) -> int:
+        left, top, right, bottom = rect
+        cx = min(max(x, left), right)
+        cy = min(max(y, top), bottom)
+        return (x - cx) ** 2 + (y - cy) ** 2
+
+    return min(rects, key=dist_sq)
+
+
+def _linux_work_area(x: int, y: int) -> tuple[int, int, int, int] | None:
+    """Query active monitor work areas via ``xrandr --listmonitors`` (cached 5 s)."""
+    global _XRANDR_CACHE
+    if not sys.platform.startswith("linux"):
+        return None
+    now = time.monotonic()
+    if _XRANDR_CACHE is not None and (now - _XRANDR_CACHE[0]) < _XRANDR_TTL_S:
+        return _pick_monitor_area(_XRANDR_CACHE[1], x, y)
+    try:
+        res = subprocess.run(
+            ["xrandr", "--listmonitors"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=1.5, **no_window_kwargs(),
+        )
+        rects = _parse_xrandr_monitors(res.stdout) if res.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        rects = []
+    if not rects:
+        return None
+    _XRANDR_CACHE = (now, rects)
+    return _pick_monitor_area(rects, x, y)
+
+
+def _is_wayland() -> bool:
+    return sys.platform.startswith("linux") and bool(
+        os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
+    )
+
+
 def work_area(win: tk.Misc, x: int = 0, y: int = 0) -> tuple[int, int, int, int]:
     """(left, top, right, bottom) of the usable area of the monitor nearest (x, y)."""
     try:
@@ -127,6 +199,10 @@ def work_area(win: tk.Misc, x: int = 0, y: int = 0) -> tuple[int, int, int, int]
             return r.left, r.top, r.right, r.bottom
     except Exception:
         pass
+    if sys.platform.startswith("linux"):
+        area = _linux_work_area(int(x), int(y))
+        if area is not None:
+            return area
     return 0, 0, win.winfo_screenwidth(), max(200, win.winfo_screenheight() - 40)
 
 
@@ -175,11 +251,17 @@ def center_over(win: tk.Toplevel, parent: tk.Misc | None) -> None:
     if owner is None:
         rect = (0, 0, win.winfo_screenwidth(), win.winfo_screenheight())
     area = work_area(win, rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
+    wayland_owned = _is_wayland() and owner is not None
+    if wayland_owned:
+        # On Wayland/XWayland, saved +X+Y offsets from another monitor can place
+        # a transient dialog completely off-screen on a narrower monitor.
+        size = (min(size[0], max(1, area[2] - area[0])),
+                min(size[1], max(1, area[3] - area[1])))
     x, y = centered_position(rect, size, area)
     # Width and height, not only the place. A position-only geometry leaves the
     # size to the compositor, and Hyprland opens that as a large empty window.
     wanted = format_geometry(size[0], size[1], x, y)
-    if stored:
+    if stored and not wayland_owned:
         wanted = format_geometry(stored[0], stored[1], *( (stored[2], stored[3]) if stored[2] is not None else (x, y) ))
     win.geometry(wanted)
     win._msr_place = wanted  # type: ignore[attr-defined]

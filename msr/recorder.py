@@ -2232,12 +2232,22 @@ class StreamRecorder:
             sv["handed_back"].discard(ch)
             sv["restart_at"].pop(ch, None)
             cfg = self._worker_config(ch, exit_when_offline=True)
-            proc = self._spawn_worker(ch, cfg)
+            poller = getattr(self, "poller", None)
+            probe = (
+                poller.pop_live_handoff(ch)
+                if poller is not None and hasattr(poller, "pop_live_handoff")
+                else None
+            )
+            proc = (
+                self._spawn_worker(ch, cfg, initial_probe=probe)
+                if probe is not None
+                else self._spawn_worker(ch, cfg)
+            )
             self.processes[ch] = [proc]
             logging.info(f"Started live capture worker for {ch} (PID {proc.pid})")
             return True
 
-    def _spawn_worker(self, ch, config_dict):
+    def _spawn_worker(self, ch, config_dict, initial_probe=None):
         if (isinstance(config_dict, dict)
                 and self._channel_platform(ch) != "fishtank"
                 and "Fishtank" in config_dict):
@@ -2245,6 +2255,8 @@ class StreamRecorder:
         worker_args = (ch, config_dict, self.should_stop, self.status_queue,
                        self._get_wake_event(ch), self.runtime, self.log_queue,
                        self.remux_sem)
+        if initial_probe is not None:
+            worker_args = worker_args + (initial_probe,)
         proc = mp.Process(target=record_worker, args=(worker_args,))
         proc.daemon = True
         proc.start()

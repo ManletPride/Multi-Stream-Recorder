@@ -905,7 +905,7 @@ def create_preview_frame(raw_file, output_file, ffmpeg_path, logger,
     return False, last_error
 
 
-def _stderr_reader_thread(proc, logger, tool_name, verbose=False):
+def _stderr_reader_thread(proc, logger, tool_name, verbose=False, diag=None):
     """Background thread that reads and logs stderr from the recording process.
 
     When verbose=False, aggressively filters ffmpeg's stream info, HLS metadata,
@@ -939,6 +939,7 @@ def _stderr_reader_thread(proc, logger, tool_name, verbose=False):
     BENIGN_ERROR_PATTERNS = (
         'keepalive request failed',     # ffmpeg HLS keepalive retry (IPv6, harmless)
         'retrying with new connection', # ffmpeg successfully retries, no data loss
+        'error reading http response: end of file',  # CDN closed idle HLS keep-alive; ffmpeg reconnects transparently
     )
 
     # Patterns suppressed even in verbose mode — lines that are genuinely harmless
@@ -984,6 +985,9 @@ def _stderr_reader_thread(proc, logger, tool_name, verbose=False):
             if not line:
                 continue
             lower = line.lower()
+
+            if diag is not None and 'no playable streams found' in lower:
+                diag['offline_confirmed'] = True
 
             # Always suppress these regardless of verbose setting
             if any(pat in lower for pat in ALWAYS_SUPPRESS):
@@ -1163,6 +1167,15 @@ def _watch_resolution_change_thread(raw_file, resolution_change_ref, ffmpeg_path
             return
 
 
+def _capture_tool_name(platform, format_urls=None, rumble_hls_url=None):
+    """Return the actual capture binary name used for a platform/probe combination."""
+    if platform == "fishtank" or format_urls or rumble_hls_url:
+        return "ffmpeg"
+    if platform in ("kick", "twitch", "tiktok"):
+        return "streamlink"
+    return "yt-dlp"
+
+
 def monitor_recording_process(proc, raw_file, start_time, max_record_hours,
                               platform, logger, status_queue, channel_key,
                               stop_event, last_status, file_creation_timeout=60,
@@ -1171,7 +1184,7 @@ def monitor_recording_process(proc, raw_file, start_time, max_record_hours,
                               ffmpeg_path="ffmpeg", watch_resolution_changes=False,
                               resolution_check_interval=20,
                               bg_remux_state=None, remux_lock=None,
-                              on_size_limit=None, from_start=None):
+                              on_size_limit=None, from_start=None, diag=None):
     """Monitor a recording subprocess and update status via queue.
 
     Spawns a background thread to read stderr for real-time logging.
@@ -1201,7 +1214,7 @@ def monitor_recording_process(proc, raw_file, start_time, max_record_hours,
     the caller should immediately start a new segment rather than entering
     the reconnect grace period.
     """
-    tool_name = tool_name_override or ("yt-dlp" if platform in ["kick", "youtube", "rumble", "custom"] else "streamlink")
+    tool_name = tool_name_override or _capture_tool_name(platform)
     zero_byte_strikes = 0
     file_appeared = False
     file_gone_since = None   # when the file we were writing stopped existing (a drive that went away)
@@ -1224,7 +1237,7 @@ def monitor_recording_process(proc, raw_file, start_time, max_record_hours,
 
     # Start stderr reader thread.
     stderr_thread = threading.Thread(
-        target=_stderr_reader_thread, args=(proc, logger, tool_name, verbose),
+        target=_stderr_reader_thread, args=(proc, logger, tool_name, verbose, diag),
         daemon=True, name=f"stderr-{channel_key}",
     )
     stderr_thread.start()
@@ -2537,10 +2550,11 @@ def _reap_capture(proc, logger):
 
 def record_worker(args):
     """Worker process to record a single channel."""
-    # log_queue and remux_sem are optional so callers passing 6- or 7-tuples keep working.
+    # log_queue, remux_sem, and initial_probe are optional so older tuple shapes keep working.
     channel_entry, config_dict, stop_event, status_queue, wake_event, runtime = args[:6]
     log_queue = args[6] if len(args) > 6 else None
     remux_sem = args[7] if len(args) > 7 else None
+    initial_probe = args[8] if len(args) > 8 else None
 
     # Reconstruct config in child process
     config = new_parser()
@@ -2999,13 +3013,27 @@ def record_worker(args):
                             logger.info(f"TikTok live API fallback: {wc_err or 'not live'}")
             elif platform in ["youtube", "custom"]:
                 check_info.clear()
-                is_live, stream_title, error, need_impersonate, resolved_url, format_urls = check_stream_ytdlp(
-                    url, logger, stream_check_timeout, cookies_file, info=check_info)
-                # If yt-dlp resolved to a different URL (e.g. Rumble channel -> video),
-                # use the resolved URL for recording so yt-dlp can actually download it
-                if resolved_url:
-                    recording_url = resolved_url
-                    logger.info(f"Using resolved URL for recording: {redact_for_log(recording_url)}")
+                if platform == "custom" and isinstance(initial_probe, dict):
+                    probe, initial_probe = initial_probe, None
+                    is_live = True
+                    stream_title = probe.get("title")
+                    error = None
+                    need_impersonate = bool(probe.get("need_impersonate"))
+                    resolved_url = probe.get("resolved_url")
+                    format_urls = probe.get("format_urls")
+                    if isinstance(probe.get("check_info"), dict):
+                        check_info.update(probe["check_info"])
+                    if resolved_url:
+                        recording_url = resolved_url
+                    logger.info("Using fresh go-live probe from poller — skipping duplicate yt-dlp check")
+                else:
+                    is_live, stream_title, error, need_impersonate, resolved_url, format_urls = check_stream_ytdlp(
+                        url, logger, stream_check_timeout, cookies_file, info=check_info)
+                    # If yt-dlp resolved to a different URL (e.g. Rumble channel -> video),
+                    # use the resolved URL for recording so yt-dlp can actually download it
+                    if resolved_url:
+                        recording_url = resolved_url
+                        logger.info(f"Using resolved URL for recording: {redact_for_log(recording_url)}")
             elif platform == "fishtank":
                 stream_id = fishtank_auth.resolve_stream_id(username)
                 is_live, stream_title, error = check_stream_fishtank(
@@ -3052,31 +3080,40 @@ def record_worker(args):
                 error_sleep_seconds = poll_base_seconds
 
                 if reconnect_mode:
-                    phase, remaining, poll_every = reconnect_window.next_poll()
-                    if phase == "fast":
-                        new_status = {"status": "Offline", "detail": f"reconnecting ({remaining}s left)", "size": "", "time": "", "progress": 0}
-                        if new_status != last_status:
-                            status_queue.put((channel_key, new_status))
-                            last_status = new_status.copy()
-                        logger.info(f"Stream dropped — fast polling ({remaining}s remaining in grace period)")
-                        interruptible_sleep(poll_every, wake_event, stop_event)
-                        continue
-                    elif phase == "extended":
-                        new_status = {"status": "Offline", "detail": f"reconnecting, slow ({remaining}s left)", "size": "", "time": "", "progress": 0}
-                        if new_status != last_status:
-                            status_queue.put((channel_key, new_status))
-                            last_status = new_status.copy()
-                        logger.info(f"Stream still down — polling every {poll_every}s ({remaining}s remaining in extended grace)")
-                        interruptible_sleep(poll_every, wake_event, stop_event)
-                        continue
-                    else:
-                        # Grace period expired — stream didn't come back
-                        logger.info("Reconnect grace period expired — resuming normal offline polling")
+                    offline_reason = check_info.get("offline_reason") if platform == "custom" else None
+                    if offline_reason in ("private", "away"):
+                        logger.info(f"Room is {offline_reason} — skipping reconnect grace period")
                         reconnect_mode = False
-                        status_queue.put((channel_key, {  # agent control: "ended" event
-                            "status": "Offline", "detail": "reconnect grace period over",
+                        status_queue.put((channel_key, {
+                            "status": "Offline", "detail": f"room {offline_reason}",
                             "size": "", "time": "", "progress": 0, "event": "ended"}))
                         _finalize_pending_group()
+                    else:
+                        phase, remaining, poll_every = reconnect_window.next_poll()
+                        if phase == "fast":
+                            new_status = {"status": "Offline", "detail": f"reconnecting ({remaining}s left)", "size": "", "time": "", "progress": 0}
+                            if new_status != last_status:
+                                status_queue.put((channel_key, new_status))
+                                last_status = new_status.copy()
+                            logger.info(f"Stream dropped — fast polling ({remaining}s remaining in grace period)")
+                            interruptible_sleep(poll_every, wake_event, stop_event)
+                            continue
+                        elif phase == "extended":
+                            new_status = {"status": "Offline", "detail": f"reconnecting, slow ({remaining}s left)", "size": "", "time": "", "progress": 0}
+                            if new_status != last_status:
+                                status_queue.put((channel_key, new_status))
+                                last_status = new_status.copy()
+                            logger.info(f"Stream still down — polling every {poll_every}s ({remaining}s remaining in extended grace)")
+                            interruptible_sleep(poll_every, wake_event, stop_event)
+                            continue
+                        else:
+                            # Grace period expired — stream didn't come back
+                            logger.info("Reconnect grace period expired — resuming normal offline polling")
+                            reconnect_mode = False
+                            status_queue.put((channel_key, {  # agent control: "ended" event
+                                "status": "Offline", "detail": "reconnect grace period over",
+                                "size": "", "time": "", "progress": 0, "event": "ended"}))
+                            _finalize_pending_group()
 
                 if exit_when_offline:
                     handed_back = True
@@ -3431,12 +3468,15 @@ def record_worker(args):
                         pass
                     return False
 
+                capture_tool = _capture_tool_name(platform, format_urls, rumble_hls_url)
+                capture_diag = {}
                 last_status, split_requested = monitor_recording_process(
                     proc, raw_file, start_time, max_record_hours,
                     platform, logger, status_queue, channel_key,
                     stop_event, last_status,
                     # from-start: yt-dlp reads the DASH manifest before any file appears
                     max(file_creation_timeout, 120) if from_start else file_creation_timeout,
+                    tool_name_override=capture_tool,
                     verbose=verbose,
                     max_file_size_gb=max_file_size_gb,
                     stream_info=stream_info,
@@ -3449,6 +3489,7 @@ def record_worker(args):
                     remux_lock=remux_lock,
                     on_size_limit=_on_size_limit,
                     from_start=from_start,
+                    diag=capture_diag,
                 )
 
                 next_cap = overlap_handoff.get("proc")
@@ -3533,12 +3574,7 @@ def record_worker(args):
                         raw_file = merged
                     else:
                         logger.error("From-start parts could not be merged - kept for the next start")
-            if platform == "fishtank" or format_urls or rumble_hls_url:
-                tool_name = "ffmpeg"
-            elif platform in ("kick", "twitch", "tiktok"):
-                tool_name = "streamlink"
-            else:
-                tool_name = "yt-dlp"
+            tool_name = _capture_tool_name(platform, format_urls, rumble_hls_url)
             logger.info(f"{tool_name} exited with code: {exit_code}")
 
             # If the recording ended on its own (not user-initiated stop) and
@@ -3594,6 +3630,18 @@ def record_worker(args):
             # the next capture while the closed file's handles drain.
             if not split_requested:
                 time.sleep(2)  # let file handles be released
+
+            if not os.path.exists(raw_file) and not stop_event.is_set() and capture_diag.get("offline_confirmed"):
+                logger.info("Streamlink confirmed no playable streams — stream is offline")
+                new_status = {"status": "Offline", "detail": "stream offline", "size": "", "time": "", "progress": 0}
+                if new_status != last_status:
+                    status_queue.put((channel_key, new_status))
+                    last_status = new_status.copy()
+                if exit_when_offline and not reconnect_mode:
+                    handed_back = True
+                    break
+                interruptible_sleep(10, wake_event, stop_event)
+                continue
 
             # ── Alternate streamlink command for Kick ──
             # Kick already records with streamlink. If that first command

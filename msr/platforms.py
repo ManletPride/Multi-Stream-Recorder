@@ -1142,11 +1142,11 @@ def check_stream_ytdlp(url, logger, timeout=30, cookies_file=None, info=None):
     if cookies_file:
         check_cmd.extend(["--cookies", cookies_file])
     check_cmd.extend(["--", url])
-    logger.info(f"Check cmd (yt-dlp): {redact_cmd_for_log(check_cmd)}")
+    logger.debug(f"Check cmd (yt-dlp): {redact_cmd_for_log(check_cmd)}")
 
     try:
         check = subprocess.run(check_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
-        logger.info(f"Check returncode={check.returncode}")
+        logger.debug(f"Check returncode={check.returncode}")
 
         # Check for outdated yt-dlp-ejs challenge solver regardless of returncode —
         # the warning appears in stderr even on successful checks and will silently
@@ -1159,7 +1159,24 @@ def check_stream_ytdlp(url, logger, timeout=30, cookies_file=None, info=None):
 
         if check.stderr and check.returncode != 0:
             stderr_snippet = redact_for_log(check.stderr[:200])
-            logger.info(f"Check stderr: {stderr_snippet}")
+            stderr_lower_log = check.stderr.lower()
+            offline_reason = None
+            if "private show" in stderr_lower_log:
+                offline_reason = "private"
+            elif "currently away" in stderr_lower_log:
+                offline_reason = "away"
+            elif (
+                "room is currently offline" in stderr_lower_log
+                or "is offline" in stderr_lower_log
+                or "not currently live" in stderr_lower_log
+            ):
+                offline_reason = "offline"
+            if offline_reason:
+                if info is not None:
+                    info["offline_reason"] = offline_reason
+                logger.debug(f"Check stderr: {stderr_snippet}")
+            else:
+                logger.info(f"Check stderr: {stderr_snippet}")
 
         if check.returncode == 0 and check.stdout:
             try:
@@ -2417,9 +2434,11 @@ def build_recording_command_ffmpeg_merge(video_url, audio_url, raw_file, config,
             ffmpeg_path,
             "-loglevel", loglevel,
             "-protocol_whitelist", _FFMPEG_NETWORK_PROTOCOLS,
+            "-http_persistent", "0",
             "-headers", headers,
             "-i", video_url,
             "-protocol_whitelist", _FFMPEG_NETWORK_PROTOCOLS,
+            "-http_persistent", "0",
             "-headers", headers,
             "-i", audio_url,
             "-c", "copy",
@@ -2436,6 +2455,7 @@ def build_recording_command_ffmpeg_merge(video_url, audio_url, raw_file, config,
             ffmpeg_path,
             "-loglevel", loglevel,
             "-protocol_whitelist", _FFMPEG_NETWORK_PROTOCOLS,
+            "-http_persistent", "0",
             "-headers", headers,
             "-i", manifest_url,
             "-c", "copy",
@@ -2613,8 +2633,8 @@ def build_recording_command_streamlink_kick(url, raw_file, quality, verbose, str
     cmd = [
         "streamlink",
         "--http-header", "User-Agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "--retry-streams", "10",
-        "--retry-max", "3",
+        "--retry-streams", "5",
+        "--retry-max", "2",
         "--retry-open", "3",
         "--stream-segment-threads", "3",
         "--stream-segment-timeout", "60",
@@ -2647,8 +2667,8 @@ def build_recording_command_streamlink(url, raw_file, quality, platform, config,
         ])
 
     cmd.extend([
-        "--retry-streams", "30",
-        "--retry-max", "10",
+        "--retry-streams", "5",
+        "--retry-max", "2",
         "--retry-open", "3",
         "--stream-segment-threads", "3",
         "--stream-segment-timeout", "60",
