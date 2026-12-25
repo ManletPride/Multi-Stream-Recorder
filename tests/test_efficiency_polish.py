@@ -117,6 +117,7 @@ class TikTokWebcastEfficiencyTests(unittest.TestCase):
             coord = poller_mod.PollCoordinator(
                 cfg, {"poll_interval_minutes": 1.0}, queue.Queue(),
                 on_live=lambda ch: True, data_dir=tmp, clock=lambda: clock_now[0],
+                tiktok_http=lambda *_a, **_k: {"state": "inconclusive"},
             )
             slot = poller_mod._ChannelSlot(
                 "tiktok:alice", "tiktok", "alice", "https://www.tiktok.com/@alice/live", 0.0, 60.0,

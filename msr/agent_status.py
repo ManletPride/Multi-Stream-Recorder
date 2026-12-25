@@ -17,8 +17,8 @@ EVENTS_KEEP = 500
 EVENT_KINDS = ("live", "stopped", "remux_started", "finished", "error", "offline", "ended",
                # app-wide (channel null):
                "health_problem", "disk_low", "update_available", "library_action")
-HEALTH_EVERY = 30.0       # seconds between health checks for the status file
-QUEUE_EVERY = 15.0        # seconds between scans of Recorded/ for the cleanup queue
+HEALTH_EVERY = 60.0       # seconds between health checks for the status file
+QUEUE_EVERY = 30.0        # seconds between scans of Recorded/ for the cleanup queue
 
 
 def iso(ts):
@@ -154,6 +154,9 @@ class Tracker:
 
     def _seen(self, key, st):
         st = st or {}
+        if st.get("event") == "stitched":
+            self._on_stitched(key, st.get("final_paths") or (), st.get("replaced_paths") or ())
+            return
         status = str(st.get("status", "") or "")
         detail = str(st.get("detail", "") or "")
         old = self._last.get(key)
@@ -222,6 +225,40 @@ class Tracker:
         info["last_error"] = redact_for_log(text)[:300]
         info["last_error_at"] = now
         self.emit("error", key, error=info["last_error"])
+
+    def _on_stitched(self, key, final_paths, replaced_paths):
+        """Replace superseded reconnect-part entries in ``self.finished`` with stitched MP4(s)."""
+        from msr.library import sidecar_seconds
+        drop = {
+            os.path.normcase(os.path.abspath(p))
+            for p in list(replaced_paths or ()) + list(final_paths or ())
+            if p
+        }
+        if drop:
+            kept = deque(maxlen=FINISHED_KEEP)
+            for item in self.finished:
+                p = item.get("path") or ""
+                if p and os.path.normcase(os.path.abspath(p)) in drop:
+                    continue
+                kept.append(item)
+            self.finished = kept
+        now = self.clock()
+        for path in final_paths or ():
+            if not path or not os.path.isfile(path):
+                continue
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = None
+            self.finished.append({
+                "channel": self._public_channel(key),
+                "path": path,
+                "size": size,
+                "duration_seconds": sidecar_seconds(path),
+                "finished_at": iso(now),
+                "time": now,
+                "remux_ok": True,
+            })
 
     def _finished(self, key, ok, error, path=None):
         """Record a finished recording. Without ``path``: the newest .mp4 in the channel's
@@ -490,14 +527,21 @@ def health(config, update=None, tools=None):
     if tools is None:
         tools = st._tools()
     problems = []
+    main_free = None
     try:
-        problems = list(st.build_status(os.path.abspath(config.config_file), tools=tools)["problems"])
+        snap = st.build_status(os.path.abspath(config.config_file), tools=tools, check_running=False)
+        problems = list(snap["problems"])
+        main_free = (snap.get("config") or {}).get("recordings_folder", {}).get("free_gb")
     except Exception as e:
         problems.append(f"status check failed: {e}")
     min_gb = config.getfloat("Recording", "min_disk_space_gb", fallback=5.0)
     streams = config.get("Paths", "streams_dir", fallback="") or ""
     fb = storage.fallback_root(config.get("Paths", "fallback_dir", fallback=""), streams)
-    disk = {"main": _disk(streams, min_gb), "fallback": _disk(fb, min_gb) if fb else None}
+    if main_free is not None and streams:
+        main_disk = {"path": streams, "free_gb": main_free, "min_gb": min_gb, "low": main_free < min_gb}
+    else:
+        main_disk = _disk(streams, min_gb)
+    disk = {"main": main_disk, "fallback": _disk(fb, min_gb) if fb else None}
     if disk["fallback"] and disk["fallback"]["low"]:
         problems.append(f"fallback drive free space ({disk['fallback']['free_gb']} GB) is below "
                         f"min_disk_space_gb ({min_gb:g})")
@@ -619,7 +663,13 @@ def parse_since(text, now=None):
 def busy_channels(rec):
     """Channels whose files are being written or remuxed right now."""
     try:
-        statuses = dict(rec.status_dict) if rec is not None else {}
+        raw = rec.status_dict if rec is not None else None
+        if raw is None:
+            statuses = {}
+        elif hasattr(raw, "copy"):
+            statuses = raw.copy()
+        else:
+            statuses = dict(raw)
     except Exception:
         return []
     out = []

@@ -284,6 +284,7 @@ def config_for_worker(config, *, platform: str | None = None) -> dict:
                 tg.pop(key, None)
     if (platform or "").strip().lower() != "fishtank":
         out.pop("Fishtank", None)
+    out.pop("PushWake", None)
     return out
 
 

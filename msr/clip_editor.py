@@ -160,6 +160,7 @@ class ClipEditor:
         self._play_from = (0.0, 0.0)       # (media time, wall clock) fallback clock
         self._stop_at: float | None = None
         self._frame_gen = 0
+        self._frame_after = None
         self._last_length_check = 0.0
         self._length_busy = False
         self._saving = False
@@ -766,24 +767,40 @@ class ClipEditor:
         """Two stages: the keyframe at or before the spot first (no forward decode: fast after a
         far jump on a slow disk), then the exact frame. A newer position cancels both."""
         self._frame_gen += 1
+        if self._frame_after is not None:
+            try:
+                self.win.after_cancel(self._frame_after)
+            except tk.TclError:
+                pass
+            self._frame_after = None
         gen, t, src = self._frame_gen, self.pos, self.src
         hit = self._cache.get(self._cache_key(src, t))
         if hit is not None:
             self._cache[self._cache_key(src, t)] = self._cache.pop(self._cache_key(src, t))
             self.q.put(("frame", gen, hit, True))
             return
-        stale = lambda: gen != self._frame_gen or self._closed  # noqa: E731
 
-        def work(keyframe):
-            time.sleep(0.02)              # coalesce a burst of drag events
+        def _launch():
+            self._frame_after = None
+            stale = lambda: gen != self._frame_gen or self._closed  # noqa: E731
             if stale():
                 return
-            ppm = self._grab(self.ffmpeg, src, t, keyframe=keyframe, cancel=stale)
-            if not stale() and (ppm or not keyframe):
-                self.q.put(("frame", gen, ppm, not keyframe))
-        # both at once: the keyframe-only decode lands first, the exact one replaces it
-        for keyframe in (True, False):
-            threading.Thread(target=work, args=(keyframe,), daemon=True).start()
+
+            def work(keyframe):
+                if stale():
+                    return
+                ppm = self._grab(self.ffmpeg, src, t, keyframe=keyframe, cancel=stale)
+                if not stale() and (ppm or not keyframe):
+                    self.q.put(("frame", gen, ppm, not keyframe))
+
+            # both at once: the keyframe-only decode lands first, the exact one replaces it
+            for keyframe in (True, False):
+                threading.Thread(target=work, args=(keyframe,), daemon=True).start()
+
+        try:
+            self._frame_after = self.win.after(20, _launch)
+        except tk.TclError:
+            pass
 
     def _on_frame(self, gen, ppm, exact) -> None:
         if gen != self._frame_gen or self.playing:
@@ -983,6 +1000,12 @@ class ClipEditor:
         self._closed = True
         self._wave_stop()
         self._stop_playback()
+        if self._frame_after is not None:
+            fa, self._frame_after = self._frame_after, None
+            try:
+                self.win.after_cancel(fa)
+            except tk.TclError:
+                pass
         if self._job is not None:
             job, self._job = self._job, None
             try:

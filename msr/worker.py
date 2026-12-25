@@ -26,6 +26,7 @@ from msr.config import (
 )
 from msr import storage
 from msr.clip_core import ts_timeline
+from msr import deps as _deps
 from msr.deps import HAS_PSUTIL
 from msr.preview_state import build_ladder
 from msr.platforms import (
@@ -42,8 +43,10 @@ from msr.platforms import (
     check_stream_rumble_html,
     check_stream_streamlink,
     check_stream_ytdlp,
+    check_tiktok_api_live,
     check_tiktok_live_webcast,
     resolve_best_fishtank_variant,
+    youtube_scheduled_poll_delay,
 )
 from msr import nowindow as _nowindow
 from msr.nowindow import no_window_kwargs
@@ -2091,9 +2094,11 @@ def process_finished_raw(raw_file, mp4_file, pending_dir, ffmpeg_path, logger,
         except Exception as _mv_err:
             logger.error(f"Failed to move MP4 to processed: {_mv_err}")
             return False, 0, str(_mv_err)
+        actual_dur = _probe_duration(ffmpeg_path, mp4_file)
+        meta_dur = actual_dur if (actual_dur is not None and actual_dur > 0) else elapsed
         save_metadata(
             mp4_file, username, platform,
-            start_wall.isoformat(), elapsed, stream_title,
+            start_wall.isoformat(), meta_dur, stream_title,
         )
         _log_audio_track(mp4_file, ffmpeg_path, platform, logger)
         return True, mp4_size, None
@@ -2106,9 +2111,11 @@ def process_finished_raw(raw_file, mp4_file, pending_dir, ffmpeg_path, logger,
     if not success:
         return False, mp4_size, error
 
+    actual_dur = _probe_duration(ffmpeg_path, mp4_file)
+    meta_dur = actual_dur if (actual_dur is not None and actual_dur > 0) else elapsed
     save_metadata(
         mp4_file, username, platform,
-        start_wall.isoformat(), elapsed, stream_title,
+        start_wall.isoformat(), meta_dur, stream_title,
     )
     _log_audio_track(mp4_file, ffmpeg_path, platform, logger)
 
@@ -2181,41 +2188,184 @@ def _finished_recordings(parts, final=None):
     return out
 
 
-def finalize_recording_group(parts, group_base_name, processed_path, pending_dir,
-                              ffmpeg_path, ffmpeg_timeout, username, platform, logger):
-    """Stitch a reconnect-continuity group into one continuous final MP4.
+def _parse_fps_ratio(raw):
+    """Parse an ffprobe frame-rate string like '60/1' or '30000/1001' into a float, or None."""
+    if not raw or not isinstance(raw, str) or raw in ("0/0", "0", "N/A"):
+        return None
+    try:
+        if "/" in raw:
+            num, den = raw.split("/", 1)
+            n, d = float(num), float(den)
+            if d <= 0:
+                return None
+            val = n / d
+        else:
+            val = float(raw)
+        return val if 1.0 <= val <= 240.0 else None
+    except (ValueError, ZeroDivisionError):
+        return None
 
-    Some sources (e.g. Chaturbate's LL-HLS/CMAF delivery) periodically rotate
-    the manifest session, which makes the recording process exit cleanly even
-    though the stream never actually went down. The worker loop already
-    reconnects and resumes recording within `reconnect_grace_minutes`, but
-    without this step each reconnect would produce its own small, separate
-    final file ("clips") instead of one continuous recording.
 
-    `parts` is a list of dicts, in recording order, one per segment that was
-    interrupted by an unplanned drop and picked back up within the grace
-    period. Each dict has: mp4, meta, start_wall, elapsed, title.
+def _probe_stream_signature(ffmpeg_path, media_path):
+    """Return video/audio stream parameters for lossless concat compatibility, or None."""
+    try:
+        probe_cmd = [
+            ffprobe_from_ffmpeg(ffmpeg_path),
+            "-v", "quiet",
+            "-print_format", "json",
+            "-show_streams",
+            media_path,
+        ]
+        res = subprocess.run(
+            probe_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, **no_window_kwargs(),
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        data = json.loads(res.stdout)
+        streams = data.get("streams") or []
+        if not streams:
+            return None
+        v = next((s for s in streams if s.get("codec_type") == "video"), None)
+        a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        if v is None and a is None and streams:
+            # Minimal probe stubs (e.g. FakeFfmpeg) omit codec_type.
+            v = streams[0]
+        sig = {}
+        if v is not None:
+            codec = (v.get("codec_name") or "").strip().lower()
+            if codec:
+                sig["v_codec"] = codec
+            for key in ("width", "height"):
+                val = v.get(key)
+                if isinstance(val, int) and val > 0:
+                    sig[key] = val
+            profile = (v.get("profile") or "").strip().lower()
+            if profile and profile != "unknown":
+                sig["profile"] = profile
+            pix = (v.get("pix_fmt") or "").strip().lower()
+            if pix:
+                sig["pix_fmt"] = pix
+            fps = _parse_fps_ratio(v.get("avg_frame_rate")) or _parse_fps_ratio(v.get("r_frame_rate"))
+            if fps is not None:
+                sig["fps"] = fps
+        if a is not None:
+            acodec = (a.get("codec_name") or "").strip().lower()
+            if acodec:
+                sig["a_codec"] = acodec
+            srate = str(a.get("sample_rate") or "").strip()
+            if srate and srate != "0":
+                sig["a_rate"] = srate
+            ach = a.get("channels")
+            if isinstance(ach, int) and ach > 0:
+                sig["a_channels"] = ach
+        return sig or None
+    except Exception:
+        return None
 
-    If there's only one part, no reconnect ever happened for this session —
-    it's already sitting at the correct final filename, so there's nothing
-    to do. With two or more parts, they're losslessly concatenated (stream
-    copy, no re-encode) into a single file so the end user sees one
-    recording instead of several.
+
+def _signatures_compatible(sig_a, sig_b):
+    """Return ``(compatible, reason)`` for stream-copy MP4 concatenation.
+
+    Missing fields degrade gracefully (compatible) so partial probes or test
+    stubs never block stitching; mismatches between two known values refuse
+    lossless concat before ffmpeg produces a corrupted single-stsd MP4.
     """
-    if not parts:
-        return []
-    if len(parts) == 1:
-        return _finished_recordings(parts)
+    if not sig_a or not sig_b:
+        return True, None
+    if ("width" in sig_a and "width" in sig_b and "height" in sig_a and "height" in sig_b
+            and (sig_a["width"] != sig_b["width"] or sig_a["height"] != sig_b["height"])):
+        return False, (
+            f"resolution changed ({sig_a['width']}x{sig_a['height']} -> "
+            f"{sig_b['width']}x{sig_b['height']})"
+        )
+    for key, label in (
+        ("v_codec", "video codec"),
+        ("width", "video width"),
+        ("height", "video height"),
+        ("profile", "video profile"),
+        ("pix_fmt", "pixel format"),
+        ("a_codec", "audio codec"),
+        ("a_rate", "audio sample rate"),
+        ("a_channels", "audio channels"),
+    ):
+        if key in sig_a and key in sig_b and sig_a[key] != sig_b[key]:
+            return False, f"{label} changed ({sig_a[key]} -> {sig_b[key]})"
+    if "fps" in sig_a and "fps" in sig_b:
+        lo, hi = min(sig_a["fps"], sig_b["fps"]), max(sig_a["fps"], sig_b["fps"])
+        if lo > 0 and (hi / lo) > 1.2:
+            return False, f"frame rate changed ({sig_a['fps']:.1f}fps -> {sig_b['fps']:.1f}fps)"
+    return True, None
 
-    logger.info(f"Stitching {len(parts)} reconnect segments into one continuous recording...")
 
-    final_file = os.path.join(processed_path, f"{group_base_name}.mp4")
-    merge_tmp = os.path.join(processed_path, f"{group_base_name}.merging.mp4")
-    list_file = os.path.join(processed_path, f"{group_base_name}.concat_list.txt")
+def _partition_stitch_groups(parts, sigs, max_bytes, logger):
+    """Split ``parts`` into contiguous sub-runs safe to stream-copy concat."""
+    runs = []
+    cur_run = []
+    cur_sig = None
+    cur_bytes = 0
+    for part, sig in zip(parts, sigs):
+        try:
+            sz = os.path.getsize(part["mp4"]) if os.path.exists(part["mp4"]) else 0
+        except OSError:
+            sz = 0
+        if not cur_run:
+            cur_run = [part]
+            cur_sig = sig
+            cur_bytes = sz
+            continue
+        compat, why = _signatures_compatible(cur_sig, sig)
+        if not compat:
+            logger.warning(
+                f"Skipping stitch between {os.path.basename(cur_run[-1]['mp4'])} and "
+                f"{os.path.basename(part['mp4'])} ({why}) — keeping separate playable files"
+            )
+            runs.append(cur_run)
+            cur_run = [part]
+            cur_sig = sig
+            cur_bytes = sz
+            continue
+        if max_bytes > 0 and (cur_bytes + sz) > max_bytes:
+            logger.info(
+                f"Keeping {os.path.basename(part['mp4'])} separate from "
+                f"{os.path.basename(cur_run[0]['mp4'])} — combined size "
+                f"({human_size(cur_bytes + sz)}) would exceed max_file_size_gb "
+                f"({human_size(max_bytes)})"
+            )
+            runs.append(cur_run)
+            cur_run = [part]
+            cur_sig = sig
+            cur_bytes = sz
+            continue
+        cur_run.append(part)
+        cur_bytes += sz
+    if cur_run:
+        runs.append(cur_run)
+    return runs
+
+
+def _stitch_one_run(run, run_base_name, processed_path, pending_dir,
+                    ffmpeg_path, ffmpeg_timeout, username, platform, logger,
+                    remux_sem=None):
+    """Concatenate a single verified-compatible run of 2+ segments."""
+    logger.info(f"Stitching {len(run)} reconnect segments into {run_base_name}.mp4...")
+
+    final_file = os.path.join(processed_path, f"{run_base_name}.mp4")
+    merge_tmp = os.path.join(processed_path, f"{run_base_name}.merging.mp4")
+    list_file = os.path.join(processed_path, f"{run_base_name}.concat_list.txt")
+
+    total_bytes = sum(
+        os.path.getsize(p['mp4']) for p in run if os.path.exists(p['mp4'])
+    )
+    scaled_timeout = max(ffmpeg_timeout, int(total_bytes / (1024 ** 3) * 60) + 120)
+    if scaled_timeout > ffmpeg_timeout:
+        logger.info(
+            f"Large stitch ({human_size(total_bytes)}) — concat timeout scaled to {scaled_timeout}s"
+        )
 
     try:
         with open(list_file, 'w', encoding='utf-8') as f:
-            for part in parts:
+            for part in run:
                 # ffmpeg's concat demuxer needs embedded single quotes escaped
                 safe_path = part['mp4'].replace("'", r"'\''")
                 f.write(f"file '{safe_path}'\n")
@@ -2224,21 +2374,22 @@ def finalize_recording_group(parts, group_base_name, processed_path, pending_dir
             ffmpeg_path, "-y", "-f", "concat", "-safe", "0",
             "-i", list_file, "-c", "copy", merge_tmp,
         ]
-        result = subprocess.run(
-            concat_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=ffmpeg_timeout,
-            **no_window_kwargs()
-        )
+        with _RemuxSlot(remux_sem):
+            result = subprocess.run(
+                concat_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=scaled_timeout, **no_window_kwargs(),
+            )
 
         verified, why = (False, "no output")
         if result.returncode == 0 and os.path.exists(merge_tmp) and os.path.getsize(merge_tmp) > 0:
             verified, why = verify_media_output(
-                [p['mp4'] for p in parts], merge_tmp, ffmpeg_path, logger, min_bytes=1)
+                [p['mp4'] for p in run], merge_tmp, ffmpeg_path, logger, min_bytes=1)
         if not verified:
             if result.returncode == 0:
                 logger.error(f"Stitched output rejected ({why})")
             logger.error(
                 f"Segment stitching failed (ffmpeg exit {result.returncode}) — "
-                f"leaving {len(parts)} segments as separate files. "
+                f"leaving {len(run)} segments as separate files. "
                 f"stderr: {(result.stderr or '')[-500:]}"
             )
             if os.path.exists(merge_tmp):
@@ -2246,13 +2397,13 @@ def finalize_recording_group(parts, group_base_name, processed_path, pending_dir
                     os.remove(merge_tmp)
                 except Exception:
                     pass
-            return _finished_recordings(parts)
+            return _finished_recordings(run)
 
         # Move the now-superseded individual parts (mp4 + metadata sidecar)
         # out of the way into PendingDeletion — same treatment as raw .ts
         # files — instead of hard-deleting them, in case the stitch needs
         # to be redone or inspected.
-        for part in parts:
+        for part in run:
             for src in (part['mp4'], part.get('meta')):
                 if src and os.path.exists(src):
                     try:
@@ -2266,39 +2417,98 @@ def finalize_recording_group(parts, group_base_name, processed_path, pending_dir
 
         shutil.move(merge_tmp, final_file)
 
-        total_elapsed = sum(p['elapsed'] for p in parts)
+        probed_dur = _probe_duration(ffmpeg_path, final_file)
+        total_elapsed = probed_dur if (probed_dur is not None and probed_dur > 0) else sum(p['elapsed'] for p in run)
         merged_size = os.path.getsize(final_file)
         logger.info(
             f"Stitched recording complete: {os.path.basename(final_file)} "
             f"({human_size(merged_size)}, {format_elapsed(total_elapsed)} total "
-            f"across {len(parts)} segments)"
+            f"across {len(run)} segments)"
         )
 
         save_metadata(
             final_file, username, platform,
-            parts[0]['start_wall'].isoformat(),
+            run[0]['start_wall'].isoformat(),
             total_elapsed,
-            parts[0].get('title'),
+            run[0].get('title'),
         )
-        return _finished_recordings(parts, final_file)
+        return _finished_recordings(run, final_file)
 
     except subprocess.TimeoutExpired:
-        logger.error(f"Segment stitching timed out — leaving {len(parts)} segments as separate files")
+        logger.error(f"Segment stitching timed out after {scaled_timeout}s — leaving {len(run)} segments as separate files")
         if os.path.exists(merge_tmp):
             try:
                 os.remove(merge_tmp)
             except Exception:
                 pass
-        return _finished_recordings(parts)
+        return _finished_recordings(run)
     except Exception as e:
-        logger.error(f"Segment stitching failed: {e} — leaving {len(parts)} segments as separate files")
-        return _finished_recordings(parts)
+        logger.error(f"Segment stitching failed: {e} — leaving {len(run)} segments as separate files")
+        return _finished_recordings(run)
     finally:
         if os.path.exists(list_file):
             try:
                 os.remove(list_file)
             except Exception:
                 pass
+
+
+def finalize_recording_group(parts, group_base_name, processed_path, pending_dir,
+                              ffmpeg_path, ffmpeg_timeout, username, platform, logger,
+                              max_file_size_gb=0.0, remux_sem=None):
+    """Stitch a reconnect-continuity group into continuous final MP4(s).
+
+    Checks stream compatibility (codec, resolution, profile, pixel format, frame
+    rate, audio parameters) and ``max_file_size_gb`` before running ``-c copy``
+    concatenation so incompatible reconnect segments stay as separate playable
+    files instead of producing corrupted single-stsd MP4s.
+    """
+    if not parts:
+        return []
+    if len(parts) == 1:
+        return _finished_recordings(parts)
+
+    sigs = [_probe_stream_signature(ffmpeg_path, p['mp4']) for p in parts]
+    max_bytes = int(float(max_file_size_gb) * (1024 ** 3)) if max_file_size_gb and float(max_file_size_gb) > 0 else 0
+    runs = _partition_stitch_groups(parts, sigs, max_bytes, logger)
+
+    ready = []
+    for idx, run in enumerate(runs):
+        if len(run) == 1:
+            ready.extend(_finished_recordings(run))
+            continue
+        if idx == 0 and group_base_name:
+            run_base = group_base_name
+        else:
+            run_base = os.path.splitext(os.path.basename(run[0]['mp4']))[0]
+        ready.extend(_stitch_one_run(
+            run, run_base, processed_path, pending_dir,
+            ffmpeg_path, ffmpeg_timeout, username, platform, logger,
+            remux_sem=remux_sem,
+        ))
+    return ready
+
+
+def _check_kick_live(username, logger, stream_check_timeout, cookies_file):
+    """Lightweight Kick live check: curl_cffi HTTP API first, streamlink fallback.
+
+    Avoids spawning dozens of heavy ``streamlink --json`` subprocesses during the
+    reconnect grace period after a Kick stream ends.
+    """
+    if _deps.HAS_CURL_CFFI:
+        try:
+            from msr.presence import fetch_kick_channel
+            data = fetch_kick_channel(username, timeout=min(stream_check_timeout, 15))
+            if isinstance(data, dict):
+                ls = data.get("livestream")
+                if isinstance(ls, dict) and ls.get("is_live", True):
+                    title = ls.get("session_title") or ""
+                    return True, title, None
+                return False, None, None
+        except Exception as e:
+            logger.debug(f"Kick HTTP live check failed, falling back to streamlink: {e}")
+    kick_timeout = max(stream_check_timeout, 45)
+    return check_stream_kick_api(username, logger, kick_timeout, cookies_file)
 
 
 # ────────────────────────────────────────────────
@@ -2565,16 +2775,35 @@ def record_worker(args):
             except Exception:
                 logger.debug("telegram: could not queue %s", os.path.basename(str(path)), exc_info=True)
 
+    def _emit_stitched_if_merged(parts, ready):
+        if len(parts) <= 1 or not ready:
+            return
+        orig = [p.get("mp4") for p in parts if p.get("mp4")]
+        if set(ready) == set(orig):
+            return
+        replaced = [p for p in orig if p not in set(ready)]
+        try:
+            status_queue.put((channel_key, {
+                "event": "stitched",
+                "final_paths": list(ready),
+                "replaced_paths": replaced,
+            }))
+        except Exception:
+            pass
+
     def _finalize_pending_group():
         nonlocal group_parts, group_base_name
         paths, title, started = [], None, None
-        if group_parts:
-            title = group_parts[0].get("title")
-            started = group_parts[0].get("start_wall")
+        parts_snapshot = list(group_parts)
+        if parts_snapshot:
+            title = parts_snapshot[0].get("title")
+            started = parts_snapshot[0].get("start_wall")
             paths = finalize_recording_group(
-                group_parts, group_base_name, processed_path, pending_dir,
+                parts_snapshot, group_base_name, processed_path, pending_dir,
                 ffmpeg_path, ffmpeg_timeout, username, platform, logger,
+                max_file_size_gb=max_file_size_gb, remux_sem=remux_sem,
             ) or []
+            _emit_stitched_if_merged(parts_snapshot, paths)
         group_parts = []
         group_base_name = None
         _note_telegram(paths, title, started)
@@ -2702,12 +2931,8 @@ def record_worker(args):
             rumble_hls_url = None
             recording_url = url  # may be overridden by resolved URL
             if platform == "kick":
-                # Try streamlink for Kick first — it has a JS challenge solver
-                # for Cloudflare that yt-dlp lacks.  Use longer timeout since
-                # the first check may need to launch a headless browser.
-                kick_timeout = max(stream_check_timeout, 45)
-                is_live, stream_title, error = check_stream_kick_api(
-                    username, logger, kick_timeout, cookies_file)
+                is_live, stream_title, error = _check_kick_live(
+                    username, logger, stream_check_timeout, cookies_file)
                 if is_live is None:
                     # streamlink check failed — fall back to yt-dlp
                     logger.info("Kick streamlink check inconclusive — falling back to yt-dlp")
@@ -2737,23 +2962,41 @@ def record_worker(args):
                         if resolved_url:
                             recording_url = resolved_url
             elif platform == "tiktok":
-                is_live, stream_title, error, need_impersonate, resolved_url, format_urls = check_stream_ytdlp(url, logger, stream_check_timeout, cookies_file)
-                if resolved_url:
-                    recording_url = resolved_url
-                    logger.info(f"Using resolved URL for recording: {redact_for_log(recording_url)}")
-                # yt-dlp often reports 24/7 / US-TTP LIVEs as offline. Confirm
-                # via api-live/user/room, /live HTML roomId, then Webcast.
-                if not is_live:
-                    logger.info("TikTok: yt-dlp reported offline — cross-checking via TikTok live APIs")
-                    wc_live, _, wc_title, wc_err = check_tiktok_live_webcast(
-                        username, cookies_file, logger, stream_check_timeout)
-                    if wc_live:
-                        logger.info("TikTok: live API confirms LIVE (yt-dlp said offline)")
-                        is_live = True
-                        stream_title = wc_title or stream_title
-                        error = None
-                    else:
-                        logger.info(f"TikTok live API fallback: {wc_err or 'not live'}")
+                tt_probe = check_tiktok_api_live(
+                    username, cookies_file=cookies_file, logger=logger,
+                    timeout=min(stream_check_timeout, 15),
+                )
+                tt_state = tt_probe.get("state") if isinstance(tt_probe, dict) else "inconclusive"
+                if tt_state == "live":
+                    is_live = True
+                    stream_title = tt_probe.get("title")
+                    error = None
+                elif tt_state == "offline":
+                    is_live = False
+                    stream_title = None
+                    error = None
+                elif tt_state == "rate_limited":
+                    is_live = False
+                    stream_title = None
+                    error = tt_probe.get("error") or "TikTok rate limited (HTTP 429)"
+                else:
+                    is_live, stream_title, error, need_impersonate, resolved_url, format_urls = check_stream_ytdlp(url, logger, stream_check_timeout, cookies_file)
+                    if resolved_url:
+                        recording_url = resolved_url
+                        logger.info(f"Using resolved URL for recording: {redact_for_log(recording_url)}")
+                    # yt-dlp often reports 24/7 / US-TTP LIVEs as offline. Confirm
+                    # via api-live/user/room, /live HTML roomId, then Webcast.
+                    if not is_live:
+                        logger.info("TikTok: yt-dlp reported offline — cross-checking via TikTok live APIs")
+                        wc_live, _, wc_title, wc_err = check_tiktok_live_webcast(
+                            username, cookies_file, logger, stream_check_timeout)
+                        if wc_live:
+                            logger.info("TikTok: live API confirms LIVE (yt-dlp said offline)")
+                            is_live = True
+                            stream_title = wc_title or stream_title
+                            error = None
+                        else:
+                            logger.info(f"TikTok live API fallback: {wc_err or 'not live'}")
             elif platform in ["youtube", "custom"]:
                 check_info.clear()
                 is_live, stream_title, error, need_impersonate, resolved_url, format_urls = check_stream_ytdlp(
@@ -2844,19 +3087,26 @@ def record_worker(args):
                 # When realtime push (Kick/Twitch WebSocket) is actively listening,
                 # relax the fallback safety-net poll floor to 10 minutes so idle
                 # channels don't spawn streamlink --json every 3 minutes.
-                push_active = False
-                if platform in ("kick", "twitch"):
-                    try:
-                        push_active = bool(runtime.get(f"{platform}_push:{channel_key}", False))
-                    except Exception:
-                        push_active = False  # Manager unavailable during shutdown
-                effective_base = max(poll_base_seconds, 600.0) if push_active else poll_base_seconds
-                sleep_time = jittered_sleep(effective_base, poll_jitter_percent)
-                detail = f"next check ~{int(sleep_time)}s"
-                if platform == "fishtank" and getattr(fishtank_auth, "last_detail", None):
-                    detail = f"{fishtank_auth.last_detail} - {detail}"
-                if push_active:
-                    detail = f"push: listening \u00b7 {detail}"
+                if platform == "youtube" and check_info.get("live_status") == "is_upcoming":
+                    sleep_time, detail = youtube_scheduled_poll_delay(
+                        check_info.get("release_timestamp"),
+                        poll_base_seconds,
+                        poll_jitter_percent,
+                    )
+                else:
+                    push_active = False
+                    if platform in ("kick", "twitch"):
+                        try:
+                            push_active = bool(runtime.get(f"{platform}_push:{channel_key}", False))
+                        except Exception:
+                            push_active = False  # Manager unavailable during shutdown
+                    effective_base = max(poll_base_seconds, 600.0) if push_active else poll_base_seconds
+                    sleep_time = jittered_sleep(effective_base, poll_jitter_percent)
+                    detail = f"next check ~{int(sleep_time)}s"
+                    if platform == "fishtank" and getattr(fishtank_auth, "last_detail", None):
+                        detail = f"{fishtank_auth.last_detail} - {detail}"
+                    if push_active:
+                        detail = f"push: listening \u00b7 {detail}"
                 new_status = {"status": "Offline", "detail": detail, "size": "", "time": "", "progress": 0}
                 if new_status != last_status:
                     status_queue.put((channel_key, new_status))
@@ -3077,7 +3327,10 @@ def record_worker(args):
                                 closing_parts, closing_name, processed_path,
                                 pending_dir, ffmpeg_path, ffmpeg_timeout,
                                 username, platform, logger,
+                                max_file_size_gb=max_file_size_gb,
+                                remux_sem=remux_sem,
                             )
+                            _emit_stitched_if_merged(closing_parts, ready)
                             _note_telegram(ready, stream_title, start_wall)
                         else:
                             logger.error(f"Background remux failed: {error}")

@@ -215,9 +215,15 @@ class BottomBar:
                 fresh=_te.TokenStore(self.library_data_dir).get_fresh,
             )
 
+        def _status_snap():
+            sd = getattr(self._get_recorder(), "status_dict", None)
+            if not sd:
+                return {}
+            return sd.copy() if hasattr(sd, "copy") else dict(sd)
+
         self.health_ctl = _health_ui.HealthController(
             self.frame, config=self.config,
-            get_status=lambda: dict(getattr(self._get_recorder(), "status_dict", None) or {}),
+            get_status=_status_snap,
             get_folder=lambda: self.config.get("Paths", "streams_dir", fallback="") or "",
             free_gb=_health_free_gb,
             get_versions=lambda: _health.check_tools(

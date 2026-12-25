@@ -1326,7 +1326,13 @@ def open_local_path(path):
     elif sys.platform == "darwin":
         subprocess.Popen(["open", path])
     else:
-        subprocess.Popen(["xdg-open", path])
+        subprocess.Popen(
+            ["xdg-open", path],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 def reveal_in_file_browser(path):
@@ -1337,7 +1343,13 @@ def reveal_in_file_browser(path):
     elif sys.platform == "darwin":
         subprocess.Popen(["open", "-R", path])
     else:
-        subprocess.Popen(["xdg-open", os.path.dirname(path)])
+        subprocess.Popen(
+            ["xdg-open", os.path.dirname(path)],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 def open_existing_folder(configured, default="", opener=None):
@@ -1987,6 +1999,7 @@ _QUERY_PARAM_RE = re.compile(r'([?&])([^=&\s]+)=([^&\s]*)')
 # The token itself is digits, a colon, then a long secret. Scrub both.
 _BOT_URL_RE = re.compile(r"https?://api\.telegram\.org/bot\S+", re.IGNORECASE)
 _BOT_TOKEN_RE = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{20,}")
+_NTFY_TOPIC_RE = re.compile(r"(https?://(?:www\.)?ntfy\.sh/)[^\s\"'<>?#]+", re.IGNORECASE)
 
 
 # Path segments of signed CDN URLs (googlevideo: /expire/N/ei/X/ip/ADDR/.../sig/S/lsig/L)
@@ -2061,6 +2074,7 @@ def redact_for_log(text):
     text = _SENSITIVE_ARG_HEADER_RE.sub(r'\1***', text)
     text = _BOT_URL_RE.sub("https://api.telegram.org/bot***/...", text)
     text = _BOT_TOKEN_RE.sub("***", text)
+    text = _NTFY_TOPIC_RE.sub(r"\1***", text)
     return text
 
 

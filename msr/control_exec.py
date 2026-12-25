@@ -77,15 +77,30 @@ class _Job:
             return False
 
 
+_SHUTDOWN = object()
+
+
 class SerialQueue:
     """Jobs from any thread, run in order on one owner thread (``drain`` runs there)."""
 
-    def __init__(self, label, timeout=DEFAULT_TIMEOUT):
+    def __init__(self, label, timeout=DEFAULT_TIMEOUT, on_enqueue=None):
         self.label = label
         self.timeout = float(timeout)
         self.owner = None
         self._q = queue.Queue()
         self._closed = False
+        self._on_enqueue = on_enqueue
+
+    def set_on_enqueue(self, callback) -> None:
+        self._on_enqueue = callback
+
+    def _notify_enqueue(self) -> None:
+        cb = self._on_enqueue
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def is_owner(self) -> bool:
         return self.owner is not None and threading.current_thread() is self.owner
@@ -101,6 +116,7 @@ class SerialQueue:
             return
         if not self._closed:
             self._q.put(_Job(fn))
+            self._notify_enqueue()
 
     def call(self, fn, what=None, timeout=None):
         """Run fn on the owner thread and return its result (or raise its error)."""
@@ -112,6 +128,7 @@ class SerialQueue:
         wait = self.timeout if timeout is None else float(timeout)
         job = _Job(fn)
         self._q.put(job)
+        self._notify_enqueue()
         if not job.done.wait(wait):
             if job.cancel():
                 raise ControlError(f"'{what}' timed out: the {self.label} was busy for {wait:g} s and did not "
@@ -134,6 +151,8 @@ class SerialQueue:
                 job = self._q.get_nowait()
             except queue.Empty:
                 break
+            if job is _SHUTDOWN:
+                continue
             job.run()
             ran += 1
             if time.monotonic() >= end:
@@ -148,17 +167,23 @@ class SerialQueue:
                 job = self._q.get_nowait()
             except queue.Empty:
                 break
+            if job is _SHUTDOWN:
+                continue
             if job.cancel():
                 job.done.set()
 
 
 class TkPump:
-    """Drains a SerialQueue on the Tk thread every ``interval`` ms. Create it on that thread."""
+    """Drains a SerialQueue on the Tk thread with adaptive idle backoff. Create it on that thread."""
 
-    def __init__(self, root, jobs, interval=50):
+    IDLE_TICKS_BEFORE_BACKOFF = 10
+
+    def __init__(self, root, jobs, interval=50, idle_interval=250):
         self.root = root
         self.jobs = jobs
         self.interval = int(interval)
+        self.idle_interval = max(self.interval, int(idle_interval))
+        self._idle_ticks = 0
         self._stopped = False
         self._after = None
         jobs.owner = threading.current_thread()
@@ -170,12 +195,19 @@ class TkPump:
     def _tick(self):
         if self._stopped:
             return
+        ran = 0
         try:
-            self.jobs.drain()
+            ran = self.jobs.drain()
         except Exception:
             logging.exception("control: queued job failed")
+        if ran:
+            self._idle_ticks = 0
+            delay = self.interval
+        else:
+            self._idle_ticks += 1
+            delay = self.idle_interval if self._idle_ticks >= self.IDLE_TICKS_BEFORE_BACKOFF else self.interval
         try:
-            self._after = self.root.after(self.interval, self._tick)
+            self._after = self.root.after(delay, self._tick)
         except Exception:  # window gone
             self._stopped = True
 
@@ -200,14 +232,17 @@ class SerialExecutor(SerialQueue):
 
     def _loop(self):
         while not self._closed:
-            try:
-                job = self._q.get(timeout=0.5)
-            except queue.Empty:
-                continue
+            job = self._q.get()
+            if job is _SHUTDOWN:
+                break
             try:
                 job.run()
             except Exception:
                 logging.exception("control: queued job failed")
+
+    def close(self) -> None:
+        super().close()
+        self._q.put(_SHUTDOWN)
 
 
 class GuiBridge(AppAdapter):

@@ -1,4 +1,5 @@
 """Session orchestrator: worker processes, cleanup, Kick push listener."""
+import datetime
 import json
 import logging
 import multiprocessing as mp
@@ -32,7 +33,32 @@ from msr.kick_realtime import (
     BROWSER_HEADERS, CENTRIFUGO_MAX_SUBS, cf_connect, cf_refresh, cf_subscribe,
     cf_unsubscribe, negotiate, new_client_id, parse_centrifugo_message, pusher_url,
 )
-from msr.worker import MAX_CONCURRENT_REMUXES, record_worker, remux_to_mp4, save_metadata, verify_remux_output
+from msr.worker import (
+    MAX_CONCURRENT_REMUXES,
+    _probe_duration,
+    record_worker,
+    remux_to_mp4,
+    save_metadata,
+    verify_remux_output,
+)
+
+
+def _ensure_cleanup_metadata(mp4_file, raw_file, platform, username_dir, ffmpeg_path):
+    """Write a ``.meta.json`` sidecar after cleanup remux if one does not exist yet."""
+    if not mp4_file or not platform or not username_dir:
+        return
+    meta_file = mp4_file.rsplit(".", 1)[0] + ".meta.json"
+    if os.path.exists(meta_file):
+        return
+    dur = _probe_duration(ffmpeg_path, mp4_file)
+    if dur is None or dur <= 0:
+        return
+    try:
+        end_ts = os.path.getmtime(raw_file) if (raw_file and os.path.exists(raw_file)) else os.path.getmtime(mp4_file)
+    except OSError:
+        end_ts = time.time()
+    start_dt = datetime.datetime.fromtimestamp(max(0.0, end_ts - dur))
+    save_metadata(mp4_file, username_dir, platform, start_dt.isoformat(), dur, None)
 
 # ────────────────────────────────────────────────
 #          Background Cleanup Thread
@@ -396,6 +422,7 @@ class BackgroundCleaner:
                                 logging.warning(f"Cleanup: Could not move {filename} to PendingDeletion: {move_err}")
                             continue
 
+                    _ensure_cleanup_metadata(mp4_file, raw_file, platform, username_dir, ffmpeg_path)
                     pending_path = os.path.join(pending_dir, filename)
                     max_retries = 5
                     moved = False
@@ -636,13 +663,18 @@ PUSH_RETRY_MAX = 1800
 PUSH_CATCHUP_MIN_GAP = 300     # at most one post-reconnect catch-up check per 5 min
 PUSH_RESUB_SUMMARY_DELAY = 10  # seconds after a reconnect before the one summary line
 CATCHUP_SPREAD_MAX = 60        # catch-up wakes are spread over at most this many seconds
+KICK_LIVE_DEDUPE_SECONDS = 15.0
 
 
 class _QuietGoodbye(logging.Filter):
-    """websocket-client logs an ordinary server drop as ERROR '... - goodbye';
-    the listeners log the drop themselves."""
+    """websocket-client logs ordinary connects/drops; the listeners log state transitions."""
     def filter(self, record):
-        return not str(record.getMessage()).rstrip().endswith("goodbye")
+        msg = str(record.getMessage()).strip()
+        if msg.endswith("goodbye"):
+            return False
+        if msg == "Websocket connected" and record.levelno <= logging.INFO:
+            return False
+        return True
 
 
 logging.getLogger("websocket").addFilter(_QuietGoodbye())
@@ -669,7 +701,7 @@ def parse_kick_push_event(msg):
     StreamerIsLive payload normally has no viewer count; it is read when
     present (``viewer_count`` / ``viewers``) so newer payloads just work.
     """
-    out = {"kind": None, "channel_id": None, "viewers": None, "title": "", "since": None}
+    out = {"kind": None, "channel_id": None, "viewers": None, "title": "", "since": None, "livestream_id": None}
     if not isinstance(msg, dict):
         return out
     event = msg.get("event", "")
@@ -701,6 +733,7 @@ def parse_kick_push_event(msg):
         out["viewers"] = _safe_int(ls.get("viewer_count", ls.get("viewers")))
         out["title"] = ls.get("session_title") or ""
         out["since"] = ls.get("created_at") or ls.get("start_time")
+        out["livestream_id"] = ls.get("id")
     return out
 
 
@@ -767,6 +800,8 @@ class KickPushListener:
         self._reconnect = False        # current connection follows a drop
         self._resub_count = 0
         self._catchup = CatchUp()
+        self._recent_live: dict = {}   # slug -> (monotonic_time, livestream_id)
+        self._clock = time.monotonic
         self._cache_path = os.path.join(
             os.path.dirname(os.path.abspath(
                 getattr(config, 'config_file', 'config.ini'))),
@@ -1142,8 +1177,23 @@ class KickPushListener:
             # Informational only — the recording process notices the stream
             # ending on its own (stall detector). A push event must never be
             # able to stop or kill a recording.
+            with self._lock:
+                self._recent_live.pop(slug, None)
             return
+        now = self._clock()
+        ls_id = ev.get("livestream_id")
         with self._lock:
+            prev = self._recent_live.get(slug)
+            if prev is not None:
+                prev_at, prev_id = prev
+                age = now - prev_at
+                same_stream = ls_id is not None and prev_id == ls_id and age < 60.0
+                if age < KICK_LIVE_DEDUPE_SECONDS or same_stream:
+                    self.logger.debug(
+                        f"Kick push: suppressed duplicate StreamerIsLive for {slug} ({age:.1f}s ago)"
+                    )
+                    return
+            self._recent_live[slug] = (now, ls_id)
             recording = slug in self._wanted
         if not recording:
             self.logger.info(f"Kick push: {slug} went LIVE (disabled — presence only)")
@@ -1390,6 +1440,14 @@ class StreamRecorder:
         self.twitch_push = TwitchPushListener(
             self, config, presence=presence,
             data_dir=data_dir)
+        # External go-live wake (opt-in outbound ntfy/SSE listener for YouTube,
+        # TikTok, and every other platform; additive to normal polling).
+        from msr.push_wake import ExternalPushListener
+        from msr.yt_websub import YouTubeWebSubManager
+        self.push_wake = ExternalPushListener(self, config)
+        self.yt_websub = YouTubeWebSubManager(
+            config, data_dir=data_dir, on_aliases_updated=self.push_wake.set_channel_aliases,
+        )
         # Lightweight polling coordinator: polls offline channels in-process using
         # batch Twitch Helix / Kick HTTP / a small bounded thread pool, spawning
         # mp.Process capture workers only when a channel goes live.
@@ -1420,6 +1478,11 @@ class StreamRecorder:
                          if ch.startswith('twitch:') and ch in self.stopped_channels]
             if getattr(self, 'twitch_push', None) is not None:
                 self.twitch_push.set_channels(tw, watch=tw_watch)
+            if getattr(self, 'push_wake', None) is not None:
+                active_all = [ch for ch in tracked if ch not in self.stopped_channels]
+                self.push_wake.set_channels(active_all)
+                if getattr(self, 'yt_websub', None) is not None:
+                    self.yt_websub.set_channels(active_all)
         except Exception as e:
             logging.warning(f"Kick push: subscription sync failed: {e}")
 
@@ -1565,6 +1628,14 @@ class StreamRecorder:
                 # which both misleads the GUI and makes the cleanup busy-dir
                 # guard skip the channel's directory until session end.
                 if ch in self.stopped_channels:
+                    continue
+                if isinstance(new_status, dict) and new_status.get("event") == "stitched":
+                    hook = self.__dict__.get("on_status")
+                    if hook is not None:
+                        try:
+                            hook(ch, new_status)
+                        except Exception as e:
+                            logging.debug(f"status hook: {e}")
                     continue
                 if isinstance(new_status, dict) and new_status.get("event") == "worker_done":
                     self._supervision()["handed_back"].add(ch)
@@ -1787,6 +1858,8 @@ class StreamRecorder:
 
             # Clear the individually-stopped flag (and the crash history: this is a deliberate start)
             self.stopped_channels.discard(channel_name)
+            if isinstance(self.channels, list) and channel_name not in self.channels:
+                self.channels.append(channel_name)
             sv = self._supervision()
             sv["fast"].pop(channel_name, None)
             sv["restart_at"].pop(channel_name, None)
@@ -1877,6 +1950,14 @@ class StreamRecorder:
             pass
         try:
             getattr(self, 'twitch_push', None) and self.twitch_push.stop()
+        except Exception:
+            pass
+        try:
+            getattr(self, 'push_wake', None) and self.push_wake.stop()
+        except Exception:
+            pass
+        try:
+            getattr(self, 'yt_websub', None) and self.yt_websub.stop()
         except Exception:
             pass
 
@@ -2346,6 +2427,12 @@ class StreamRecorder:
         tw = getattr(self, 'twitch_push', None)
         if tw is not None:
             tw.start()
+        pw = getattr(self, 'push_wake', None)
+        if pw is not None:
+            pw.start()
+        ytw = getattr(self, 'yt_websub', None)
+        if ytw is not None:
+            ytw.start()
 
         # Recorders are up: now remux the leftovers (low priority, one file at
         # a time, in the background).
@@ -2420,6 +2507,8 @@ class StreamRecorder:
                         "raw_file": os.path.join(username_path, filename),
                         "processed_path": processed_path,
                         "pending_dir": pending_dir,
+                        "platform": platform,
+                        "username_dir": username_dir,
                     })
         return entries
 
@@ -2457,6 +2546,8 @@ class StreamRecorder:
                 "raw_file": ts_path,
                 "processed_path": processed_path,
                 "pending_dir": pending_dir,
+                "platform": platform,
+                "username_dir": username_dir,
             })
         return {"files": entries, "snapshot_time": snapshot_time}
 
@@ -2691,6 +2782,11 @@ class StreamRecorder:
                     logging.warning(f"Startup cleanup: Could not move {filename} to PendingDeletion: {move_err}")
                 return "error"
 
+        _ensure_cleanup_metadata(
+            mp4_file, raw_file,
+            entry.get("platform"), entry.get("username_dir"),
+            ffmpeg_path,
+        )
         try:
             pending_path = os.path.join(pending_dir, filename)
             shutil.move(raw_file, pending_path)

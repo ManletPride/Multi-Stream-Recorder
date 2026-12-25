@@ -120,6 +120,8 @@ class StatusPanel:
 
         self._media_jobs_in_flight: set[tuple[str, str]] = set()
         self._storage_notice_shown = ""
+        self._last_storage_sig = None
+        self._last_io_sig = None
         self._last_tg_queue = None
 
         self.recording_first_var = tk.BooleanVar(
@@ -305,11 +307,14 @@ class StatusPanel:
 
     def show_storage_notice(self, text: str) -> None:
         t = _themes.current()
-        self.storage_notice_label.configure(bg=t["bg"], fg=t["error_fg"], text=text)
-        if text and not self.storage_notice_label.winfo_manager():
-            self.storage_notice_label.pack(fill=tk.X, padx=10, pady=(0, 4), after=self.header)
-        elif not text and self.storage_notice_label.winfo_manager():
-            self.storage_notice_label.pack_forget()
+        sig = (text, t["bg"], t["error_fg"])
+        if sig != self._last_storage_sig:
+            self._last_storage_sig = sig
+            self.storage_notice_label.configure(bg=t["bg"], fg=t["error_fg"], text=text)
+            if text and not self.storage_notice_label.winfo_manager():
+                self.storage_notice_label.pack(fill=tk.X, padx=10, pady=(0, 4), after=self.header)
+            elif not text and self.storage_notice_label.winfo_manager():
+                self.storage_notice_label.pack_forget()
         if text and text != self._storage_notice_shown:
             self.sounds.play("problem", "storage")
             if self.notifications_enabled:
@@ -325,7 +330,11 @@ class StatusPanel:
         snap = self._io_sampler.last
         sev = meter_severity(snap.disk_busy_frac)
         fg = t["error_fg"] if sev == "hot" else (t["remux_fg"] if sev == "warn" else t["fg"])
-        self.io_meter_label.configure(bg=t["bg"], fg=fg, text=format_header(snap))
+        text = format_header(snap)
+        sig = (text, t["bg"], fg)
+        if sig != self._last_io_sig:
+            self._last_io_sig = sig
+            self.io_meter_label.configure(bg=t["bg"], fg=fg, text=text)
 
     def _refresh_io_meter(self) -> None:
         reschedule = True
@@ -341,7 +350,8 @@ class StatusPanel:
             rec = self._get_recorder()
             try:
                 if rec and rec.is_running:
-                    for ch_name, st in list(rec.status_dict.items()):
+                    snap = rec.status_dict.copy() if hasattr(rec.status_dict, "copy") else dict(rec.status_dict)
+                    for ch_name, st in snap.items():
                         if not isinstance(st, dict):
                             continue
                         if not str(st.get("status", "")).lower().startswith("recording"):
@@ -368,14 +378,14 @@ class StatusPanel:
     def _paint_tg_queue(self) -> bool:
         up = self._get_telegram_uploader()
         text = ""
-        enabled = False
+        active = False
         if up is not None:
             try:
                 st = up.status()
             except Exception:
                 st = None
             if st and st.get("enabled"):
-                enabled = True
+                active = bool(st.get("pending") or st.get("state") in ("uploading", "waiting"))
                 from msr.telegram_queue import format_status
                 text = format_status(st)
         t = _themes.current()
@@ -390,18 +400,18 @@ class StatusPanel:
                     self.tg_queue_label.pack(fill=tk.X, padx=10, pady=(0, 4), after=anchor)
             elif self.tg_queue_label.winfo_ismapped():
                 self.tg_queue_label.pack_forget()
-        return enabled
+        return active
 
     def _refresh_tg_queue(self) -> None:
-        enabled = False
+        active = False
         try:
             if self.root.winfo_viewable():
-                enabled = self._paint_tg_queue()
+                active = self._paint_tg_queue()
         except tk.TclError:
             return
         except Exception:
             logging.debug("Telegram queue line", exc_info=True)
-        self.root.after(1000 if enabled else 5000, self._refresh_tg_queue)
+        self.root.after(1000 if active else 5000, self._refresh_tg_queue)
 
     # ── Selection, ordering, and preview jobs ───────────────────────────────
 
@@ -466,8 +476,9 @@ class StatusPanel:
             keys.append(key)
             iid_by_key[key] = iid
         from msr.gui import ordered_status_keys
+        status_snap = rec.status_dict.copy() if hasattr(rec.status_dict, "copy") else dict(rec.status_dict)
         ordered = ordered_status_keys(
-            keys, dict(rec.status_dict), roster,
+            keys, status_snap, roster,
             recording_first=bool(self.recording_first_var.get()),
         )
         if ordered == keys:
@@ -497,7 +508,7 @@ class StatusPanel:
         jobs = []
         seen = set()
         roster = [ch["name"] for ch in self._get_channels()]
-        snap = dict(rec.status_dict)
+        snap = rec.status_dict.copy() if hasattr(rec.status_dict, "copy") else dict(rec.status_dict)
         extra = [k for k in snap if k not in roster]
         for ch_name in roster + extra:
             if ch_name in seen:

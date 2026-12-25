@@ -1,6 +1,7 @@
 """Per-site live checks, auth, and ffmpeg/yt-dlp/streamlink command builders."""
 import base64
 import datetime
+import gzip
 import html as _html
 import http.cookiejar
 import json
@@ -15,7 +16,7 @@ import urllib.request
 
 from msr.nowindow import no_window_kwargs
 from msr.deps import HAS_CURL_CFFI, HAS_STREAMLINK, HAS_YTDLP
-from msr.util import redact_cmd_for_log, redact_for_log
+from msr.util import jittered_sleep, redact_cmd_for_log, redact_for_log
 
 
 def _is_http_url(url):
@@ -463,19 +464,62 @@ def tiktok_parse_api_live_room(data):
     return (2 in statuses), room_id, title
 
 
-def _tiktok_http_get(url, opener, timeout, logger):
-    """GET *url*. Prefer curl_cffi chrome impersonation; else cookie opener."""
-    if HAS_CURL_CFFI:
+_probe_tls = threading.local()
+
+
+def close_probe_session():
+    """Close and clear the calling thread's reusable curl_cffi HTTP session."""
+    sess = getattr(_probe_tls, "session", None)
+    _probe_tls.session = None
+    if sess is not None:
         try:
-            from curl_cffi import requests as cffi_requests
-            resp = cffi_requests.get(
+            sess.close()
+        except Exception:
+            pass
+
+
+def _get_probe_session():
+    """Return a per-thread persistent curl_cffi Session for lightweight live probes."""
+    sess = getattr(_probe_tls, "session", None)
+    if sess is not None:
+        return sess
+    from curl_cffi import requests as cffi_requests
+    sess = cffi_requests.Session(impersonate="chrome")
+    _probe_tls.session = sess
+    return sess
+
+
+def _cookie_header_for_url(cj, url):
+    """Build an RFC-matched Cookie header for *url* from *cj*, or ''."""
+    if not cj or not url:
+        return ""
+    try:
+        req = urllib.request.Request(url)
+        cj.add_cookie_header(req)
+        return req.get_header("Cookie") or ""
+    except Exception:
+        return ""
+
+
+def _tiktok_http_get(url, opener, timeout, logger):
+    """GET *url*. Prefer a reusable curl_cffi chrome session; else cookie opener."""
+    if HAS_CURL_CFFI:
+        headers = {
+            "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.tiktok.com/",
+        }
+        cj = next(
+            (h.cookiejar for h in getattr(opener, "handlers", ()) if hasattr(h, "cookiejar")),
+            None,
+        )
+        cookie_hdr = _cookie_header_for_url(cj, url)
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+        try:
+            resp = _get_probe_session().get(
                 url,
-                impersonate="chrome",
                 timeout=timeout,
-                headers={
-                    "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
-                    "Referer": "https://www.tiktok.com/",
-                },
+                headers=headers,
             )
             if resp.status_code == 200 and resp.text:
                 return resp.text
@@ -484,9 +528,422 @@ def _tiktok_http_get(url, opener, timeout, logger):
                 f"curl_cffi HTTP {resp.status_code}"
             )
         except Exception as e:
+            close_probe_session()
             logger.info(f"TikTok fallback curl_cffi GET failed: {redact_for_log(e)}")
     with opener.open(url, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
+
+
+def check_tiktok_api_live(username, cookies_file=None, logger=None, timeout=15):
+    """Lightweight single-request TikTok live check via ``/api-live/user/room/``.
+
+    Avoids spawning heavy ``yt-dlp`` subprocesses on every offline poll.
+    Returns a dict:
+        ``{"state": "live"|"offline"|"rate_limited"|"inconclusive",
+           "room_id": str|None, "title": str|None, "error": str|None}``
+    """
+    handle = (username or "").lstrip("@").strip()
+    if not handle:
+        return {"state": "inconclusive", "room_id": None, "title": None, "error": None}
+    api_url = (
+        "https://www.tiktok.com/api-live/user/room/"
+        f"?aid=1988&sourceType=54&uniqueId={urllib.parse.quote(handle)}"
+    )
+    cj = _load_tiktok_cookiejar(cookies_file, logger) if cookies_file else None
+    headers = {
+        "Accept": "application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.tiktok.com/",
+    }
+    cookie_hdr = _cookie_header_for_url(cj, api_url)
+    if cookie_hdr:
+        headers["Cookie"] = cookie_hdr
+
+    status_code = None
+    body = None
+    if HAS_CURL_CFFI:
+        try:
+            resp = _get_probe_session().get(api_url, timeout=timeout, headers=headers)
+            status_code = resp.status_code
+            body = resp.text if status_code == 200 else None
+        except Exception as e:
+            close_probe_session()
+            if logger is not None:
+                logger.debug(f"TikTok lightweight check failed: {redact_for_log(e)}")
+            return {"state": "inconclusive", "room_id": None, "title": None, "error": None}
+    else:
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(cj or http.cookiejar.MozillaCookieJar())
+        )
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "application/json,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://www.tiktok.com/",
+            },
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status_code = getattr(resp, "status", 200)
+                body = resp.read(512 * 1024).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            status_code = e.code
+        except Exception as e:
+            if logger is not None:
+                logger.debug(f"TikTok lightweight check failed: {redact_for_log(e)}")
+            return {"state": "inconclusive", "room_id": None, "title": None, "error": None}
+
+    if status_code == 429:
+        return {
+            "state": "rate_limited", "room_id": None, "title": None,
+            "error": "TikTok rate limited (HTTP 429)",
+        }
+    if status_code != 200 or not body:
+        return {"state": "inconclusive", "room_id": None, "title": None, "error": None}
+
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return {"state": "inconclusive", "room_id": None, "title": None, "error": None}
+    if not isinstance(data, dict):
+        return {"state": "inconclusive", "room_id": None, "title": None, "error": None}
+
+    api_status = data.get("statusCode", data.get("status_code"))
+    if api_status not in (None, 0):
+        # Non-zero statusCode can indicate captcha/WAF/verify or temporary block.
+        # Leave inconclusive so we don't misclassify a blocked check as cleanly offline.
+        return {"state": "inconclusive", "room_id": None, "title": None, "error": None}
+
+    is_live, room_id, title = tiktok_parse_api_live_room(data)
+    if is_live:
+        return {"state": "live", "room_id": room_id, "title": title, "error": None}
+
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        user = inner.get("user") if isinstance(inner.get("user"), dict) else {}
+        live_room = inner.get("liveRoom") if isinstance(inner.get("liveRoom"), dict) else {}
+        user_st = user.get("status")
+        room_st = live_room.get("status")
+        explicit_ended = (user_st == 4 or room_st == 4)
+        clean_user_offline = (api_status == 0 and bool(user) and ("roomId" in user or "uniqueId" in user))
+        if explicit_ended or clean_user_offline:
+            return {"state": "offline", "room_id": room_id, "title": None, "error": None}
+
+    return {"state": "inconclusive", "room_id": room_id, "title": None, "error": None}
+
+
+# ────────────────────────────────────────────────
+#          YouTube Lightweight Live Probe & Schedule Countdown
+# ────────────────────────────────────────────────
+
+_YT_CANONICAL_RE = re.compile(
+    r'<link\s+rel=["\']canonical["\']\s+href=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_YT_UPCOMING_IN_RE = re.compile(
+    r"will begin in\s+(?:(\d+)\s*(day|days|hour|hours|minute|minutes|second|seconds)|a few moments)",
+    re.IGNORECASE,
+)
+_YT_HTML_MAX_BYTES = 2 * 1024 * 1024  # cap HTML read at 2 MiB
+
+
+def _extract_yt_json_var(html, var_name):
+    """Extract and parse a top-level JS object literal assigned to *var_name*."""
+    if not html or not isinstance(html, str):
+        return None
+    pat = re.compile(
+        rf'(?:var\s+{re.escape(var_name)}|window\[["\']{re.escape(var_name)}["\']\])\s*=\s*\{{'
+    )
+    m = pat.search(html)
+    if not m:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(html, m.end() - 1)
+        return obj if isinstance(obj, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_yt_timestamp(raw):
+    """Parse a YouTube epoch string/int or ISO-8601 timestamp into Unix epoch float, or None."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if val > 1_000_000_000 else None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        val = float(s)
+        return val if val > 1_000_000_000 else None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        val = dt.timestamp()
+        return val if val > 1_000_000_000 else None
+    except ValueError:
+        return None
+
+
+def _parse_ytdlp_upcoming_stderr(stderr, now=None):
+    """Estimate scheduled start epoch from yt-dlp's 'This live event will begin in ...' text."""
+    if not stderr:
+        return None
+    m = _YT_UPCOMING_IN_RE.search(stderr)
+    if not m:
+        return None
+    base = time.time() if now is None else float(now)
+    if m.group(1) is None:
+        return base + 60.0  # "a few moments"
+    qty = int(m.group(1))
+    unit = m.group(2).lower().rstrip("s")
+    mult = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}.get(unit)
+    return base + qty * mult if mult else None
+
+
+def parse_youtube_live_html(html):
+    """Parse a YouTube ``/@handle/live`` or ``/watch?v=...`` HTML page.
+
+    Returns ``{"state": "live"|"upcoming"|"offline"|"inconclusive",
+    "title": str|None, "video_id": str|None, "scheduled_start": float|None,
+    "started_at": float|None, "rate_limited": False}``.
+    """
+    out = {
+        "state": "inconclusive",
+        "title": None,
+        "video_id": None,
+        "scheduled_start": None,
+        "started_at": None,
+        "rate_limited": False,
+    }
+    if not html or not isinstance(html, str):
+        return out
+    low_head = html[:4096].lower()
+    if "consent.youtube.com/save" in html or "our systems have detected unusual traffic" in low_head:
+        return out
+
+    player = _extract_yt_json_var(html, "ytInitialPlayerResponse")
+    if isinstance(player, dict):
+        play = player.get("playabilityStatus") if isinstance(player.get("playabilityStatus"), dict) else {}
+        status = str(play.get("status") or "").upper()
+        vd = player.get("videoDetails") if isinstance(player.get("videoDetails"), dict) else {}
+        mf_outer = player.get("microformat") if isinstance(player.get("microformat"), dict) else {}
+        mf = mf_outer.get("playerMicroformatRenderer") if isinstance(mf_outer.get("playerMicroformatRenderer"), dict) else {}
+        lbd = mf.get("liveBroadcastDetails") if isinstance(mf.get("liveBroadcastDetails"), dict) else {}
+
+        ls_outer = play.get("liveStreamability") if isinstance(play.get("liveStreamability"), dict) else {}
+        lsr = ls_outer.get("liveStreamabilityRenderer") if isinstance(ls_outer.get("liveStreamabilityRenderer"), dict) else {}
+        slate_outer = lsr.get("offlineSlate") if isinstance(lsr.get("offlineSlate"), dict) else {}
+        slate = slate_outer.get("liveStreamOfflineSlateRenderer") if isinstance(slate_outer.get("liveStreamOfflineSlateRenderer"), dict) else {}
+
+        video_id = vd.get("videoId") or lsr.get("videoId") or None
+        title = vd.get("title") or ((mf.get("title") or {}).get("simpleText") if isinstance(mf.get("title"), dict) else None) or None
+        out["video_id"] = str(video_id) if video_id else None
+        out["title"] = str(title) if title else None
+
+        sched_start = (
+            _parse_yt_timestamp(slate.get("scheduledStartTime"))
+            or _parse_yt_timestamp(lbd.get("startTimestamp"))
+        )
+        is_upcoming = bool(vd.get("isUpcoming")) or status == "LIVE_STREAM_OFFLINE"
+        if is_upcoming:
+            if lbd.get("endTimestamp") and not vd.get("isUpcoming") and slate.get("scheduledStartTime") is None:
+                out["state"] = "offline"
+                return out
+            out["state"] = "upcoming"
+            out["scheduled_start"] = sched_start
+            return out
+
+        is_live = bool(vd.get("isLive")) or bool(lbd.get("isLiveNow"))
+        if is_live and status in ("OK", ""):
+            out["state"] = "live"
+            out["started_at"] = _parse_yt_timestamp(lbd.get("startTimestamp"))
+            return out
+
+        if status in ("LOGIN_REQUIRED", "UNPLAYABLE", "ERROR", "AGE_CHECK_REQUIRED"):
+            return out  # inconclusive -> let yt-dlp handle cookies / member auth
+
+        if status == "OK" and not is_live and not is_upcoming:
+            out["state"] = "offline"
+            return out
+
+        return out
+
+    # No ytInitialPlayerResponse: offline channel pages serve the channel home
+    # with ytInitialData and a channel canonical link (not /watch?v=).
+    if "ytInitialData" in html:
+        m = _YT_CANONICAL_RE.search(html)
+        if m:
+            canon = m.group(1).lower()
+            if "/watch" not in canon and (
+                "youtube.com/channel/" in canon
+                or "youtube.com/@" in canon
+                or "youtube.com/c/" in canon
+                or "youtube.com/user/" in canon
+            ):
+                out["state"] = "offline"
+                return out
+
+    return out
+
+
+def _normalize_youtube_probe_url(url):
+    """Normalize youtube.com -> www.youtube.com to avoid an extra 301 per check."""
+    if not isinstance(url, str):
+        return url
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return url
+    host = (parts.hostname or "").lower()
+    if host == "youtube.com":
+        netloc = "www.youtube.com" + (f":{parts.port}" if parts.port else "")
+        return urllib.parse.urlunsplit((parts.scheme or "https", netloc, parts.path, parts.query, ""))
+    return url
+
+
+def check_youtube_live_html(url, cookies_file=None, logger=None, timeout=15):
+    """Single-request lightweight YouTube live/scheduled/offline probe.
+
+    Fetches the channel's ``/live`` (or ``/watch``) HTML page once with gzip,
+    parses ``ytInitialPlayerResponse`` without launching ``yt-dlp`` or JS
+    solvers, and returns a status dict. Falls back to ``inconclusive`` whenever
+    auth, consent, or unexpected markup is encountered.
+    """
+    inconclusive = {
+        "state": "inconclusive",
+        "title": None,
+        "video_id": None,
+        "scheduled_start": None,
+        "started_at": None,
+        "rate_limited": False,
+    }
+    if not _is_http_url(url) or not _url_host_matches(url, "youtube.com", "youtu.be"):
+        return inconclusive
+
+    probe_url = _normalize_youtube_probe_url(url)
+    cj = _load_tiktok_cookiejar(cookies_file, logger) if cookies_file else None
+    cookie_hdr = _cookie_header_for_url(cj, probe_url)
+    if "SOCS=" not in cookie_hdr:
+        cookie_hdr = f"{cookie_hdr}; SOCS=CAI" if cookie_hdr else "SOCS=CAI"
+
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip",
+        "Cookie": cookie_hdr,
+    }
+
+    status_code = None
+    body = None
+    if HAS_CURL_CFFI:
+        try:
+            resp = _get_probe_session().get(probe_url, timeout=timeout, headers=headers)
+            status_code = resp.status_code
+            if status_code == 200:
+                body = resp.text[:_YT_HTML_MAX_BYTES] if resp.text else None
+        except Exception as e:
+            close_probe_session()
+            if logger is not None:
+                logger.debug(f"YouTube lightweight probe failed: {redact_for_log(e)}")
+            return inconclusive
+    else:
+        req = urllib.request.Request(
+            probe_url,
+            headers={
+                **headers,
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/124.0.0.0 Safari/537.36",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status_code = getattr(resp, "status", 200)
+                raw = resp.read(_YT_HTML_MAX_BYTES)
+                if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                    try:
+                        raw = gzip.decompress(raw)
+                    except OSError:
+                        pass
+                body = raw.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            status_code = e.code
+        except Exception as e:
+            if logger is not None:
+                logger.debug(f"YouTube lightweight probe failed: {redact_for_log(e)}")
+            return inconclusive
+
+    if status_code == 429:
+        out = dict(inconclusive)
+        out["rate_limited"] = True
+        return out
+    if status_code != 200 or not body:
+        return inconclusive
+    return parse_youtube_live_html(body)
+
+
+def _fmt_countdown(seconds):
+    """Short human countdown for status lines (e.g. '2h 10m', '14m', '45s')."""
+    secs = max(0, int(round(seconds)))
+    if secs >= 3600:
+        h, rem = divmod(secs, 3600)
+        m = rem // 60
+        return f"{h}h {m}m" if m else f"{h}h"
+    if secs >= 60:
+        return f"{secs // 60}m"
+    return f"{secs}s"
+
+
+def youtube_scheduled_poll_delay(scheduled_start, poll_base, jitter_percent=20, now=None):
+    """Compute ``(wait_seconds, status_detail)`` for an upcoming YouTube stream.
+
+    - Far away (> 1h): relaxes to ~10 min so we send fewer requests than normal polling.
+    - Mid-range (15m–1h): ~5 min, never overshooting T-2 min.
+    - Approaching (3m–15m): <= 2 min, landing cleanly at T-2 min.
+    - Launch window (T-3m through T+15m): tight ~20s lightweight checks so DVR-off
+      and scheduled streams start within seconds of going live.
+    - Past T+15m (creator late/rescheduled): relaxes gracefully back to ``poll_base``.
+    """
+    base = max(10.0, float(poll_base or 180.0))
+    if scheduled_start is None:
+        wait = jittered_sleep(base, jitter_percent)
+        return wait, f"scheduled \u00b7 next check ~{int(wait)}s"
+
+    cur = time.time() if now is None else float(now)
+    delta = float(scheduled_start) - cur
+
+    if delta > 3600.0:
+        target = min(max(base, 600.0), max(60.0, delta - 300.0))
+        wait = min(jittered_sleep(target, jitter_percent), max(60.0, delta - 180.0))
+        return wait, f"scheduled in {_fmt_countdown(delta)} \u00b7 next check ~{int(wait)}s"
+
+    if delta > 900.0:
+        target = min(max(base, 300.0), max(60.0, delta - 180.0))
+        wait = min(jittered_sleep(target, jitter_percent), max(30.0, delta - 120.0))
+        return wait, f"scheduled in {_fmt_countdown(delta)} \u00b7 next check ~{int(wait)}s"
+
+    if delta > 180.0:
+        target = min(base, 120.0, max(20.0, delta - 120.0))
+        wait = min(jittered_sleep(target, min(jitter_percent, 15)), max(20.0, delta - 120.0))
+        return wait, f"scheduled in {_fmt_countdown(delta)} \u00b7 next check ~{int(wait)}s"
+
+    if delta >= -900.0:
+        tight = min(base, 20.0)
+        wait = jittered_sleep(tight, min(jitter_percent, 15))
+        label = f"scheduled in {_fmt_countdown(delta)}" if delta > 0 else "starting soon"
+        return wait, f"{label} \u00b7 checking every ~{int(round(tight))}s"
+
+    wait = jittered_sleep(base, jitter_percent)
+    return wait, f"scheduled (delayed) \u00b7 next check ~{int(wait)}s"
 
 
 _tiktok_cj_cache = {}  # path -> (mtime_ns, size, MozillaCookieJar)
@@ -713,7 +1170,7 @@ def check_stream_ytdlp(url, logger, timeout=30, cookies_file=None, info=None):
 
                 if not is_live and data.get("live_status") == "is_upcoming":
                     logger.info("Stream is scheduled but not live yet")
-                    return False, title, "scheduled (not started)", False, None, None
+                    return False, title, None, False, None, None
 
                 # Check if yt-dlp resolved to a different URL (e.g. channel page -> video)
                 resolved = data.get("webpage_url") or data.get("url")
@@ -793,7 +1250,13 @@ def check_stream_ytdlp(url, logger, timeout=30, cookies_file=None, info=None):
             if "private video" in stderr_lower or "members-only" in stderr_lower:
                 return False, None, "members-only or private", False, None, None
             elif "this live event will begin" in stderr_lower:
-                return False, None, "scheduled but not started", False, None, None
+                if info is not None:
+                    info["live_status"] = "is_upcoming"
+                    ts = _parse_ytdlp_upcoming_stderr(check.stderr)
+                    if ts is not None and not info.get("release_timestamp"):
+                        info["release_timestamp"] = ts
+                logger.info("Stream is scheduled (not started yet)")
+                return False, None, None, False, None, None
             elif "video unavailable" in stderr_lower or "no video formats" in stderr_lower:
                 logger.warning("Video unavailable — might be offline or /live redirect failed")
                 return False, None, "video unavailable", False, None, None
@@ -818,6 +1281,9 @@ def check_stream_ytdlp(url, logger, timeout=30, cookies_file=None, info=None):
                             _fill_check_info(info, data)
                             is_live = data.get("is_live", False) or data.get("live_status") == "is_live"
                             title = data.get("title") or data.get("fulltitle")
+                            if not is_live and data.get("live_status") == "is_upcoming":
+                                logger.info("Stream is scheduled but not live yet")
+                                return False, title, None, True, None, None
                             if not is_live and data.get("formats"):
                                 is_live = True
                             # Check resolved URL for impersonation path too

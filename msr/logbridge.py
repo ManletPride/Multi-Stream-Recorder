@@ -25,6 +25,11 @@ import traceback
 # 50 lines per tick. This bound is so stop() is noticed during a burst.
 _BURST = 200
 _FINAL_DRAIN = 500
+# Idle wait on the Manager queue when stop() can wake it via _STOP_SENTINEL.
+# Keeps IPC traffic ~25x lower while idle (0.2 Hz vs 5 Hz) with zero added log latency.
+_IDLE_WAIT = 5.0
+_FALLBACK_WAIT = 0.2
+_STOP_SENTINEL = ("_MSR_LOGBRIDGE_STOP",)
 
 
 def _queue_is_full(exc: BaseException) -> bool:
@@ -128,6 +133,12 @@ class LogBridge:
     def stop(self, timeout: float = 2.0) -> bool:
         """Ask the drain to finish and wait up to ``timeout`` seconds. Never blocks past that."""
         self._stop.set()
+        try:
+            put = getattr(self.queue, "put_nowait", None)
+            if callable(put):
+                put(_STOP_SENTINEL)
+        except Exception:
+            pass
         thread = self._thread
         if (thread is not None and thread.is_alive()
                 and thread is not threading.current_thread()):
@@ -137,8 +148,12 @@ class LogBridge:
     def _pull(self, timeout: float):
         try:
             if timeout:
-                return self.queue.get(timeout=timeout)
-            return self.queue.get_nowait()
+                item = self.queue.get(timeout=timeout)
+            else:
+                item = self.queue.get_nowait()
+            if item == _STOP_SENTINEL:
+                return _EMPTY
+            return item
         except queue.Empty:
             return _EMPTY
         except Exception:
@@ -172,6 +187,7 @@ class LogBridge:
             timeout = 0  # only the first call waits
 
     def _run(self) -> None:
+        wait = _IDLE_WAIT if callable(getattr(self.queue, "put_nowait", None)) else _FALLBACK_WAIT
         while not self._stop.is_set():
-            self._drain(0.2, _BURST)
+            self._drain(wait, _BURST)
         self._drain(0, _FINAL_DRAIN)

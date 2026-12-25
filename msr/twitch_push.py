@@ -462,12 +462,13 @@ class TwitchPushListener:
             if missing:
                 ids, tok = self._with_auth_retry(tok, lambda t: self.api.lookup_user_ids(t, missing))
                 self._ids.update(ids)
+            limit_hit = False
             for login in todo:
                 if self._stop.is_set() or session != self._session_id:
                     return
                 if len(self._subs) >= te.MAX_TOTAL_COST:
                     self._log_limit()
-                    return
+                    break
                 bid = self._ids.get(login)
                 if not bid:
                     continue
@@ -480,10 +481,26 @@ class TwitchPushListener:
                     (self.logger.debug if reconnect else self.logger.info)(
                         f"Twitch push: listening for {login}")
                 elif status == "limit":
-                    self._log_limit()
-                    return
+                    limit_hit = True
+                    if self._subs:
+                        self._log_limit()
+                    break
             if todo and not self._subs:
-                self._log_failure("no subscription accepted")
+                # 0 subscriptions accepted (e.g. HTTP 429 while a dead prior
+                # session still holds cost 10/10 for ~10-60s). Mark unhealthy so
+                # _run() backs off exponentially instead of resetting to 5s, and
+                # close the socket immediately instead of waiting for 4003.
+                self._healthy = False
+                why = ("subscription quota temporarily full (429) - backing off"
+                       if limit_hit else "no subscription accepted")
+                self._log_failure(why)
+                with self._lock:
+                    ws = self._ws if self._session_id == session else None
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
             elif reconnect:
                 self._reconnect_summary(gap)
         except te.TwitchAuthError as e:

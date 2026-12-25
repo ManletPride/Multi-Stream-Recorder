@@ -90,6 +90,7 @@ def _coerce_specs():
         ("Sounds", "quiet_while_locked", "bool", True, None, None),
         ("Telegram", "enabled", "bool", False, None, None),
         ("Telegram", "delete_after_upload", "bool", False, None, None),
+        ("PushWake", "enabled", "bool", False, None, None),
         ("Advanced", "verbose", "bool", False, None, None),
         ("Advanced", "streamlink_debug", "bool", False, None, None),
         ("GUI", "dark_mode", "bool", True, None, None),
@@ -162,6 +163,11 @@ SECRET_KEYS = (
     # topic id and owner id are not secrets and stay in config.ini.
     ("Telegram", "api_hash"),
     ("Telegram", "bot_token"),
+    # Private ntfy/SSE topic URL (acts like a shared secret on public ntfy.sh)
+    # and optional Bearer access token.
+    ("PushWake", "topic_url"),
+    ("PushWake", "token"),
+    ("PushWake", "yt_hub_secret"),
 )
 _noted = set()
 
@@ -352,6 +358,17 @@ class Config:
             'topic_id': '',      # forum topic (the last number in a t.me/c/… link)
             'owner_id': '',      # the user's numeric id; uploads are refused if they are not in the group
             'delete_after_upload': 'false',  # remove the local file only after every part is confirmed
+        },
+        'PushWake': {
+            # Opt-in external go-live wake via one outbound HTTPS SSE stream (ntfy).
+            # Zero port forwarding, zero extra site scraping; triggers an immediate
+            # live check on already-enabled channels when an alert mentions them.
+            # topic_url, token, and yt_hub_secret are stored encrypted (*_dpapi / *_box).
+            'enabled': 'false',
+            'topic_url': '',
+            'token': '',
+            'yt_worker_url': '',
+            'yt_hub_secret': '',
         },
         'Fishtank': {
             # Email and password for fishtank.live login.

@@ -183,7 +183,9 @@ class OptionsPanel:
                  tooltip=None, api=te, connect_job=tc.ConnectJob, opener=webbrowser.open,
                  ask_dir=None, ask_file=None, fishtank_test=_fishtank_test, ffmpeg_check=_ffmpeg_check,
                  environ=os.environ, sound_test=None, open_updates=None,
-                 on_telegram_changed=None, telegram_status=None, telegram_test=None):
+                 on_telegram_changed=None, telegram_status=None, telegram_test=None,
+                 on_push_wake_changed=None, push_wake_status=None, push_wake_test=None,
+                 yt_websub_status=None, yt_websub_sync=None):
         self.config = config
         self.data_dir = data_dir
         self.apply_setting = apply_setting
@@ -201,7 +203,13 @@ class OptionsPanel:
         self.on_telegram_changed = on_telegram_changed
         self.telegram_status = telegram_status
         self.telegram_test = telegram_test
+        self.on_push_wake_changed = on_push_wake_changed
+        self.push_wake_status = push_wake_status
+        self.push_wake_test = push_wake_test
+        self.yt_websub_status = yt_websub_status
+        self.yt_websub_sync = yt_websub_sync
         self._tg_labels = []
+        self._pw_labels = []
         self.tip = tooltip or Tooltip  # same helper as the rest of the window (msr/tooltip.py)
         self.job = None
         self._foreign = None   # a sign-in started elsewhere (control); shown, not driven
@@ -223,6 +231,7 @@ class OptionsPanel:
         self._win = self.area.window
 
         self._build_twitch(t)
+        self._build_push_wake(t)
         if open_updates is not None:
             self._build_updates()
         self._build_telegram(t)
@@ -274,6 +283,487 @@ class OptionsPanel:
         self.link.bind("<Button-1>", lambda _e: self.open_link())
         ttk.Button(self.code_row, text="Copy code", command=self.copy_code).pack(side=tk.LEFT)
         ttk.Button(self.code_row, text="Cancel", command=self.cancel).pack(side=tk.LEFT, padx=(4, 0))
+
+    def _build_push_wake(self, t):
+        """Opt-in external go-live wake via private ntfy/SSE topic (YouTube, TikTok, etc.)."""
+        box = ttk.LabelFrame(self.body, text=" External push alerts (YouTube / TikTok / ntfy) ", padding=(8, 4))
+        box.pack(fill=tk.X, pady=(8, 0))
+        self._pw_box = box
+
+        head = ttk.Frame(box)
+        head.pack(fill=tk.X)
+        enabled = str(self.config.get("PushWake", "enabled", "false")).strip().lower() in ("1", "true", "yes", "on")
+        self.pw_enabled = tk.BooleanVar(value=enabled)
+
+        def _on_pw_toggle():
+            on = bool(self.pw_enabled.get())
+            self._commit("PushWake", "enabled", "true" if on else "false")
+            if on:
+                self._set_pw_expanded(True)
+
+        cb = ttk.Checkbutton(
+            head, text="Listen for external go-live alerts", variable=self.pw_enabled,
+            command=_on_pw_toggle,
+        )
+        cb.pack(side=tk.LEFT)
+        self.tip(cb, "Keeps one idle HTTPS stream open to your private ntfy topic.\n"
+                     "Forward TikTok/YouTube phone notifications or YouTube WebSub alerts\n"
+                     "to wake enabled channels within seconds without extra site scraping.")
+        self.vars[("PushWake", "enabled")] = self.pw_enabled
+
+        self._pw_details = ttk.Frame(box)
+        self._pw_expanded = False
+        self._pw_toggle_btn = ttk.Button(
+            head, text="\u25b8 Configure",
+            command=lambda: self._set_pw_expanded(not self._pw_expanded),
+        )
+        self._pw_toggle_btn.pack(side=tk.LEFT, padx=(10, 0))
+
+        self.pw_head_status = ttk.Label(head, text="", foreground=t["muted"])
+        self.pw_head_status.pack(side=tk.LEFT, padx=(10, 0))
+        self._pw_labels.append(self.pw_head_status)
+
+        self.pw_intro = ttk.Label(
+            self._pw_details,
+            text=(
+                "Receive instant go-live wakes for YouTube, TikTok, or any site via a private ntfy topic "
+                "\u2014 no port forwarding, zero extra site polling. Normal polling stays active as fallback."
+            ),
+            wraplength=640, foreground=t["muted"],
+        )
+        self.pw_intro.pack(fill=tk.X, pady=(4, 4))
+        self._pw_labels.append(self.pw_intro)
+
+        grid = ttk.Frame(self._pw_details)
+        grid.pack(fill=tk.X)
+        grid.columnconfigure(2, weight=1)
+
+        # Row 0: Topic URL (stored encrypted; entry stays blank once saved so screenshots never leak it)
+        ttk.Label(grid, text="Topic URL").grid(row=0, column=0, sticky="w", pady=1)
+        url_cell = ttk.Frame(grid)
+        url_cell.grid(row=0, column=1, sticky="w", padx=6, pady=1)
+        url_var = tk.StringVar(value="")
+        url_entry = ttk.Entry(url_cell, textvariable=url_var, width=28, show="\u2022")
+        url_entry.pack(side=tk.LEFT)
+        url_entry.bind("<Return>", lambda _e: self._commit_push_wake_secret("topic_url", url_var), add="+")
+        url_entry.bind("<FocusOut>", lambda _e: self._commit_push_wake_secret("topic_url", url_var), add="+")
+        self.tip(url_entry, "Private ntfy topic URL (e.g. https://ntfy.sh/msr-… or your self-hosted ntfy).\n"
+                            "Encrypted at rest and hidden on screen. Click Generate for a random private topic.")
+        self.pw_gen_btn = ttk.Button(url_cell, text="Generate", command=self._generate_push_wake_topic)
+        self.pw_gen_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self.tip(self.pw_gen_btn, "Creates a fresh 192-bit random private ntfy.sh topic, saves it, turns alerts on,\n"
+                                  "and copies the URL to your clipboard.")
+        self.pw_copy_btn = ttk.Button(url_cell, text="Copy URL", command=self._copy_push_wake_url)
+        self.pw_copy_btn.pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(url_cell, text="Clear",
+                   command=lambda: self._clear_push_wake_secret("topic_url", url_var)
+                   ).pack(side=tk.LEFT, padx=(4, 0))
+        url_hint = ttk.Label(grid, text="", foreground=t["muted"])
+        url_hint.grid(row=0, column=2, sticky="w")
+        self.hints[("PushWake", "topic_url")] = url_hint
+        self.vars[("PushWake", "topic_url")] = url_var
+        self._pw_labels.append(url_hint)
+
+        # Row 1: Optional Access token
+        ttk.Label(grid, text="Access token").grid(row=1, column=0, sticky="w", pady=1)
+        tok_cell = ttk.Frame(grid)
+        tok_cell.grid(row=1, column=1, sticky="w", padx=6, pady=1)
+        tok_var = tk.StringVar(value="")
+        tok_entry = ttk.Entry(tok_cell, textvariable=tok_var, width=28, show="\u2022")
+        tok_entry.pack(side=tk.LEFT)
+        tok_entry.bind("<Return>", lambda _e: self._commit_push_wake_secret("token", tok_var), add="+")
+        tok_entry.bind("<FocusOut>", lambda _e: self._commit_push_wake_secret("token", tok_var), add="+")
+        self.tip(tok_entry, "Optional Bearer token (for self-hosted ntfy with auth or ntfy Pro).\n"
+                            "Leave blank for a random private ntfy.sh topic. Encrypted at rest.")
+        ttk.Button(tok_cell, text="Clear",
+                   command=lambda: self._clear_push_wake_secret("token", tok_var)
+                   ).pack(side=tk.LEFT, padx=(4, 0))
+        tok_hint = ttk.Label(grid, text="", foreground=t["muted"])
+        tok_hint.grid(row=1, column=2, sticky="w")
+        self.hints[("PushWake", "token")] = tok_hint
+        self.vars[("PushWake", "token")] = tok_var
+        self._pw_labels.append(tok_hint)
+
+        # Row 2: Automatic YouTube WebSub push (Cloudflare Worker — Option A auto-deploy or Option B manual)
+        ttk.Label(grid, text="YouTube push").grid(row=2, column=0, sticky="w", pady=1)
+        yt_cell = ttk.Frame(grid)
+        yt_cell.grid(row=2, column=1, sticky="w", padx=6, pady=1)
+        self.pw_yt_setup_btn = ttk.Button(
+            yt_cell, text="Set up YouTube push\u2026", command=self._open_yt_websub_setup,
+        )
+        self.pw_yt_setup_btn.pack(side=tk.LEFT)
+        self.tip(
+            self.pw_yt_setup_btn,
+            "Guided setup for instant YouTube go-live alerts via a free Cloudflare Worker.\n"
+            "Supports 1-click automatic deployment or manual paste; MSR auto-subscribes & renews channels.",
+        )
+        self.pw_yt_sync_btn = ttk.Button(yt_cell, text="Sync now", command=self._sync_yt_websub)
+        self.pw_yt_sync_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self.pw_yt_clear_btn = ttk.Button(yt_cell, text="Clear", command=self._clear_yt_websub)
+        self.pw_yt_clear_btn.pack(side=tk.LEFT, padx=(4, 0))
+        yt_hint = ttk.Label(grid, text="", foreground=t["muted"])
+        yt_hint.grid(row=2, column=2, sticky="w")
+        self.hints[("PushWake", "yt_worker_url")] = yt_hint
+        self._pw_labels.append(yt_hint)
+
+        actions = ttk.Frame(self._pw_details)
+        actions.pack(fill=tk.X, pady=(6, 0))
+        self.pw_test_btn = ttk.Button(actions, text="Test connection", command=self._push_wake_test)
+        self.pw_test_btn.pack(side=tk.LEFT)
+        self.tip(self.pw_test_btn, "Sends a harmless test ping to your topic and confirms MSR receives it.")
+        self.pw_guide_btn = ttk.Button(actions, text="Setup guide\u2026", command=self._open_push_wake_guide)
+        self.pw_guide_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.tip(self.pw_guide_btn, "Ready-to-paste examples for Android (MacroDroid/Tasker), iPhone, curl, and YouTube WebSub.")
+        self.pw_status = ttk.Label(actions, text="", foreground=t["muted"], wraplength=420)
+        self.pw_status.pack(side=tk.LEFT, padx=(10, 0))
+        self._pw_labels.append(self.pw_status)
+        self._pw_feedback = None  # (text, tone_token) shown inline next to Test / Setup guide
+
+        self._pw_refresh_hints()
+        self._set_pw_expanded(enabled)
+        self._refresh_push_wake_status()
+        if self.push_wake_status is not None:
+            self.frame.after(1500, self._poll_push_wake)
+
+    def _set_pw_expanded(self, expanded):
+        self._pw_expanded = bool(expanded)
+        if self._pw_expanded:
+            if not self._pw_details.winfo_manager():
+                self._pw_details.pack(fill=tk.X)
+            self._pw_toggle_btn.configure(text="\u25be Hide settings")
+        else:
+            if self._pw_details.winfo_manager():
+                self._pw_details.pack_forget()
+            self._pw_toggle_btn.configure(text="\u25b8 Configure")
+
+    def _pw_refresh_hints(self):
+        from msr import push_wake as pw
+        from msr.config import secret_is_saved
+        url_state = secret_is_saved(self.config, "PushWake", "topic_url")
+        url_lab = self.hints.get(("PushWake", "topic_url"))
+        if url_lab is not None:
+            if url_state == "saved":
+                masked_url = pw.mask_topic_url(pw.read_topic_url(self.config))
+                url_lab.configure(text=f"saved ({masked_url})" if masked_url else "saved \u2014 paste to replace")
+            elif url_state == "unreadable":
+                url_lab.configure(text="saved on another PC \u2014 paste or click Generate")
+            else:
+                url_lab.configure(text="not set \u2014 click Generate or paste a URL")
+        try:
+            self.pw_copy_btn.state(["!disabled"] if url_state == "saved" else ["disabled"])
+        except tk.TclError:
+            pass
+
+        tok_state = secret_is_saved(self.config, "PushWake", "token")
+        tok_lab = self.hints.get(("PushWake", "token"))
+        if tok_lab is not None:
+            tok_lab.configure(text={
+                "saved": "saved \u2014 type to replace",
+                "unreadable": "saved on another PC \u2014 type it again",
+            }.get(tok_state, "optional (self-hosted or protected ntfy)"))
+
+        from msr import yt_websub as ytw
+        try:
+            yt_info = (
+                self.yt_websub_status() if self.yt_websub_status is not None
+                else ytw.config_status_snapshot(self.config, self.data_dir)
+            ) or {}
+        except Exception:
+            yt_info = {}
+        yt_configured = bool(yt_info.get("configured"))
+        yt_lab = self.hints.get(("PushWake", "yt_worker_url"))
+        if yt_lab is not None:
+            yt_lab.configure(text=str(yt_info.get("line") or "Not configured"))
+        for btn in (getattr(self, "pw_yt_sync_btn", None), getattr(self, "pw_yt_clear_btn", None)):
+            if btn is not None:
+                try:
+                    btn.state(["!disabled"] if yt_configured else ["disabled"])
+                except tk.TclError:
+                    pass
+
+    def _commit_push_wake_secret(self, key, var):
+        val = var.get().strip()
+        if not val:
+            return
+        self._commit("PushWake", key, val)
+        var.set("")
+        self._pw_refresh_hints()
+        self._refresh_push_wake_status()
+
+    def _clear_push_wake_secret(self, key, var):
+        var.set("")
+        self._commit("PushWake", key, "")
+        self._pw_refresh_hints()
+        self._refresh_push_wake_status()
+
+    def _set_pw_feedback(self, text, tone="muted"):
+        self._pw_feedback = (text, tone) if text else None
+        t = _themes.current()
+        try:
+            self.pw_status.configure(text=text or "", foreground=t[tone])
+        except tk.TclError:
+            pass
+
+    def _generate_push_wake_topic(self):
+        from msr import dialogs, push_wake as pw
+        from msr.config import secret_is_saved
+        if secret_is_saved(self.config, "PushWake", "topic_url") == "saved":
+            if not dialogs.ask_yes_no(
+                self.frame,
+                "Replace Topic URL",
+                "You already have a saved Topic URL.\n\n"
+                "Generate a new random Topic URL? Any existing phone rule or script "
+                "sending to the old URL will need the new one.",
+                default_yes=False,
+            ):
+                return
+        url = pw.generate_private_topic_url()
+        try:
+            self.apply_setting("PushWake", "topic_url", url)
+            if not self.pw_enabled.get():
+                self.pw_enabled.set(True)
+                self.apply_setting("PushWake", "enabled", "true")
+        except Exception as exc:
+            self._set_pw_feedback(str(exc), "error")
+            self._say(str(exc), error=True)
+            return
+        self._set_pw_expanded(True)
+        self._pw_refresh_hints()
+        self._refresh_push_wake_status()
+        try:
+            self.frame.clipboard_clear()
+            self.frame.clipboard_append(url)
+            msg = "Generated private Topic URL and copied it to clipboard."
+        except tk.TclError:
+            msg = "Generated private Topic URL and enabled alerts."
+        self._set_pw_feedback(msg, "ok")
+        self._say(msg)
+        if self.on_push_wake_changed:
+            try:
+                self.on_push_wake_changed()
+            except Exception:
+                logging.debug("push wake generate", exc_info=True)
+
+    def _copy_push_wake_url(self):
+        from msr import push_wake as pw
+        url = pw.read_topic_url(self.config)
+        if not url:
+            msg = "No Topic URL saved yet \u2014 click Generate first."
+            self._set_pw_feedback(msg, "warn")
+            self._say(msg, error=True)
+            return
+        try:
+            self.frame.clipboard_clear()
+            self.frame.clipboard_append(url)
+            self._set_pw_feedback("Topic URL copied to clipboard.", "ok")
+            self._say("Topic URL copied to clipboard.")
+        except tk.TclError:
+            self._set_pw_feedback("Could not copy to clipboard.", "error")
+            self._say("Could not copy to clipboard.", error=True)
+
+    def _push_wake_test(self):
+        from msr import push_wake as pw
+        runner = self.push_wake_test or (lambda: pw.send_test_wake(self.config))
+        try:
+            self.pw_test_btn.state(["disabled"])
+        except tk.TclError:
+            pass
+        self._set_pw_feedback("Sending test alert\u2026", "info")
+        self._say("Sending test alert\u2026")
+        self._background(runner, self._push_wake_tested)
+
+    def _push_wake_tested(self, res):
+        try:
+            self.pw_test_btn.state(["!disabled"])
+        except tk.TclError:
+            pass
+        if res[0] != "ok":
+            err = str(res[1])
+            self._set_pw_feedback(err, "error")
+            self._say(err, error=True)
+            return
+        result = res[1] if isinstance(res[1], dict) else {"ok": False, "error": str(res[1])}
+        if result.get("ok"):
+            msg = result.get("message") or "Test alert succeeded."
+            self._set_pw_feedback(msg, "ok")
+            self._say(msg)
+        else:
+            err = result.get("error") or "Test alert failed."
+            self._set_pw_feedback(err, "error")
+            self._say(err, error=True)
+        self._refresh_push_wake_status()
+
+    def _open_push_wake_guide(self):
+        from msr import dialogs, push_wake as pw
+        from msr.config import secret_is_saved
+        url = pw.read_topic_url(self.config)
+        has_tok = secret_is_saved(self.config, "PushWake", "token") == "saved"
+        guide = pw.setup_guide_text(url, has_token=has_tok)
+        t = _themes.current()
+        win, frame = dialogs.new_dialog(self.frame, "External push alerts \u2014 Setup guide")
+        win.resizable(True, True)
+        text_wrap = ttk.Frame(frame)
+        text_wrap.pack(fill=tk.BOTH, expand=True)
+        txt = tk.Text(
+            text_wrap, width=78, height=24, wrap=tk.WORD,
+            bg=t["log_bg"], fg=t["log_fg"], insertbackground=t["log_fg"],
+            selectbackground=t["select_bg"], selectforeground=t["select_fg"],
+            relief=tk.FLAT, borderwidth=1, font=("Consolas", 9),
+        )
+        sb = ttk.Scrollbar(text_wrap, orient=tk.VERTICAL, command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.insert("1.0", guide)
+        txt.configure(state=tk.DISABLED)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(fill=tk.X, pady=(10, 0))
+        if url:
+            copy_url_btn = ttk.Button(btn_row, text="Copy Topic URL")
+
+            def _copy_url_in_dlg():
+                self._copy_push_wake_url()
+                try:
+                    copy_url_btn.configure(text="Copied URL!")
+                except tk.TclError:
+                    pass
+
+            copy_url_btn.configure(command=_copy_url_in_dlg)
+            copy_url_btn.pack(side=tk.LEFT)
+
+        copy_guide_btn = ttk.Button(btn_row, text="Copy guide")
+
+        def _copy_guide():
+            try:
+                win.clipboard_clear()
+                win.clipboard_append(guide)
+                copy_guide_btn.configure(text="Copied!")
+                self._say("Setup guide copied to clipboard.")
+            except tk.TclError:
+                pass
+
+        copy_guide_btn.configure(command=_copy_guide)
+        copy_guide_btn.pack(side=tk.LEFT, padx=(6 if url else 0, 0))
+        close_btn = ttk.Button(btn_row, text="Close", command=win.destroy)
+        close_btn.pack(side=tk.RIGHT)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        dialogs.run_modal(win, self.frame, focus=close_btn)
+
+    def _open_yt_websub_setup(self):
+        from msr.yt_websub_dialog import open_yt_websub_dialog
+
+        def _after_saved():
+            self.pw_enabled.set(bool(self.config.getboolean("PushWake", "enabled", False)))
+            if self.pw_enabled.get():
+                self._set_pw_expanded(True)
+            self._pw_refresh_hints()
+            self._refresh_push_wake_status()
+            if self.on_push_wake_changed:
+                try:
+                    self.on_push_wake_changed()
+                except Exception:
+                    logging.debug("yt websub saved", exc_info=True)
+
+        open_yt_websub_dialog(
+            self.frame,
+            config=self.config,
+            apply_setting=self.apply_setting,
+            on_saved=_after_saved,
+            sync_channels=self.yt_websub_sync,
+            opener=self.opener,
+        )
+        self._pw_refresh_hints()
+        self._refresh_push_wake_status()
+
+    def _sync_yt_websub(self):
+        if self.yt_websub_sync is None:
+            self._set_pw_feedback("YouTube push sync runs while MSR is open.", "warn")
+            return
+        try:
+            self.pw_yt_sync_btn.state(["disabled"])
+        except tk.TclError:
+            pass
+        self._set_pw_feedback("Subscribing enabled YouTube channels\u2026", "info")
+
+        def _done(res):
+            self._pw_refresh_hints()
+            if res[0] != "ok":
+                self._set_pw_feedback(str(res[1]), "error")
+                return
+            result = res[1] if isinstance(res[1], dict) else {"ok": False, "error": str(res[1])}
+            if result.get("ok"):
+                self._set_pw_feedback(result.get("message") or "YouTube channels subscribed.", "ok")
+            else:
+                self._set_pw_feedback(result.get("error") or "YouTube subscription sync failed.", "error")
+
+        self._background(self.yt_websub_sync, _done)
+
+    def _clear_yt_websub(self):
+        self._commit("PushWake", "yt_worker_url", "")
+        self._commit("PushWake", "yt_hub_secret", "")
+        self._pw_refresh_hints()
+        self._set_pw_feedback("Cleared YouTube Worker URL.", "muted")
+
+    def _reflect_push_wake(self, key):
+        if key in ("topic_url", "token", "yt_worker_url", "yt_hub_secret"):
+            var = self.vars.get(("PushWake", key))
+            if var is not None:
+                var.set("")
+            self._pw_refresh_hints()
+            self._refresh_push_wake_status()
+            return
+        var = self.vars.get(("PushWake", key))
+        if var is None:
+            return
+        cur = self.config.get("PushWake", key, "false")
+        on = str(cur).strip().lower() in ("1", "true", "yes", "on")
+        var.set(on)
+        if key == "enabled" and on:
+            self._set_pw_expanded(True)
+        self._refresh_push_wake_status()
+
+    def _refresh_push_wake_status(self):
+        from msr import push_wake as pw
+        try:
+            info = (self.push_wake_status() if self.push_wake_status is not None
+                    else pw.config_status_snapshot(self.config)) or {}
+        except Exception:
+            info = {}
+        line = str(info.get("line") or "")
+        state = str(info.get("state") or "off")
+        t = _themes.current()
+        if state == "connected":
+            colour = t["ok"]
+        elif state in ("error", "unconfigured"):
+            colour = t["error"] if state == "error" else t["warn"]
+        else:
+            colour = t["muted"]
+        sig = (line, colour)
+        if sig != getattr(self, "_pw_status_sig", None):
+            self._pw_status_sig = sig
+            try:
+                self.pw_head_status.configure(text="" if state == "off" else line, foreground=colour)
+                if not getattr(self, "_pw_feedback", None):
+                    self.pw_status.configure(text=line, foreground=colour)
+            except tk.TclError:
+                return
+        self._pw_refresh_hints()
+        return bool(info.get("enabled"))
+
+    def _poll_push_wake(self):
+        try:
+            if not self.frame.winfo_exists():
+                return
+            visible = bool(self.frame.winfo_viewable())
+        except tk.TclError:
+            return
+        enabled = self._refresh_push_wake_status() if visible else False
+        delay = 1500 if (visible and enabled) else 5000
+        try:
+            self.frame.after(delay, self._poll_push_wake)
+        except tk.TclError:
+            pass
 
     def _build_updates(self):
         """Shortcut to the Updates window (versions, one-click pip update with rollback)."""
@@ -746,6 +1236,11 @@ class OptionsPanel:
                 self.on_telegram_changed()
             except Exception:
                 logging.debug("telegram setting", exc_info=True)
+        if section == "PushWake" and self.on_push_wake_changed:
+            try:
+                self.on_push_wake_changed()
+            except Exception:
+                logging.debug("push wake setting", exc_info=True)
 
     def reflect(self, section, key):
         """Show the stored value (after a failed edit or a change from elsewhere)."""
@@ -761,6 +1256,9 @@ class OptionsPanel:
             return
         if section == "Telegram":
             self._reflect_telegram(key)
+            return
+        if section == "PushWake":
+            self._reflect_push_wake(key)
             return
         v = self.vars.get((section, key))
         if v is None:
@@ -991,5 +1489,13 @@ class OptionsPanel:
             self.tg_delete_warn.configure(foreground=t["warn"])
         if getattr(self, "tg_status", None) is not None and not (self.tg_status.cget("text") or ""):
             self.tg_status.configure(foreground=t["muted"])
+        if getattr(self, "pw_intro", None) is not None:
+            self.pw_intro.configure(foreground=t["muted"])
+        self._pw_status_sig = None
+        if getattr(self, "_pw_feedback", None):
+            fb_text, fb_tone = self._pw_feedback
+            self._set_pw_feedback(fb_text, fb_tone)
+        if getattr(self, "pw_status", None) is not None:
+            self._refresh_push_wake_status()
         self._preview_pattern(self.vars[("Recording", "filename_pattern")].get())
         self.refresh_status()

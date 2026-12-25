@@ -303,7 +303,7 @@ class Uploader:
         with self._lock:
             nxt = self.store.next_time(self.clock())
         if nxt is None:
-            return 5.0
+            return 15.0
         return max(0.1, min(2.0, nxt - self.clock()))
 
     def _set(self, state: str, line: str, error: str = "") -> None:

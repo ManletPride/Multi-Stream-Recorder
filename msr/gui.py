@@ -685,7 +685,9 @@ def main_gui(config):
         return days, config.getboolean('Cleanup', 'purge_on_startup', fallback=True)
 
     def _library_busy():
-        return _library_actions.busy_from_status(dict(getattr(recorder, 'status_dict', None) or {}))
+        sd = getattr(recorder, 'status_dict', None)
+        snap = sd.copy() if (sd and hasattr(sd, "copy")) else (dict(sd) if sd else {})
+        return _library_actions.busy_from_status(snap)
 
     library_data_dir = data_dir
 
@@ -736,6 +738,8 @@ def main_gui(config):
         _reflect_setting(section, key)
         if section == "Telegram":
             _telegram_sync()
+        if section == "PushWake":
+            _options_push_wake_changed()
         if section == "Fishtank":
             roster_panel.refresh_fishtank_login()
         if (section, key) == ("Advanced", "ffmpeg_path"):
@@ -748,6 +752,41 @@ def main_gui(config):
         tw = getattr(recorder, 'twitch_push', None) if recorder and recorder.is_running else None
         if tw is not None:
             threading.Thread(target=tw.restart, daemon=True, name="twitch-push-restart").start()
+
+    def _options_push_wake_changed():
+        pw = getattr(recorder, 'push_wake', None) if recorder and recorder.is_running else None
+        if pw is not None:
+            threading.Thread(target=pw.sync, daemon=True, name="push-wake-sync").start()
+        ytw = getattr(recorder, 'yt_websub', None) if recorder and recorder.is_running else None
+        if ytw is not None:
+            threading.Thread(target=ytw.sync, daemon=True, name="yt-websub-sync").start()
+
+    def _push_wake_status():
+        pw = getattr(recorder, 'push_wake', None) if recorder and recorder.is_running else None
+        if pw is not None:
+            return pw.status()
+        from msr.push_wake import config_status_snapshot
+        return config_status_snapshot(config)
+
+    def _push_wake_test():
+        from msr.push_wake import send_test_wake
+        pw = getattr(recorder, 'push_wake', None) if recorder and recorder.is_running else None
+        return send_test_wake(config, listener=pw)
+
+    def _yt_websub_status():
+        ytw = getattr(recorder, 'yt_websub', None) if recorder and recorder.is_running else None
+        if ytw is not None:
+            return ytw.status()
+        from msr.yt_websub import config_status_snapshot
+        return config_status_snapshot(config, library_data_dir)
+
+    def _yt_websub_sync():
+        ytw = getattr(recorder, 'yt_websub', None) if recorder and recorder.is_running else None
+        if ytw is not None:
+            return ytw.sync_now(force=True)
+        from msr.yt_websub import YouTubeWebSubManager
+        enabled_keys = [c["name"] for c in channels if c.get("enabled", True) and c.get("name")]
+        return YouTubeWebSubManager(config, data_dir=library_data_dir).sync_now(enabled_keys, force=True)
 
     def _telegram_sync():
         up = _telegram_uploads[0]
@@ -775,6 +814,11 @@ def main_gui(config):
         open_updates=lambda: _open_updates(),
         on_telegram_changed=_telegram_sync, telegram_status=_telegram_status,
         telegram_test=_telegram_test,
+        on_push_wake_changed=_options_push_wake_changed,
+        push_wake_status=_push_wake_status,
+        push_wake_test=_push_wake_test,
+        yt_websub_status=_yt_websub_status,
+        yt_websub_sync=_yt_websub_sync,
     )
     notebook.add(options_panel.frame, text="  Options  ")
 
@@ -1564,7 +1608,7 @@ def main_gui(config):
             _abandon_tray()
             return
         if tray_icon is not None:
-            root.after(1000, _watch_tray_dock)
+            root.after(5000, _watch_tray_dock)
 
     def _poll_tray_dock(left):
         if _dock_filter.failed:
@@ -1578,7 +1622,7 @@ def main_gui(config):
             up = False
         if up or left <= 0:
             _tray_ready[0] = True
-            root.after(1000, _watch_tray_dock)
+            root.after(5000, _watch_tray_dock)
             return
         root.after(200, lambda: _poll_tray_dock(left - 1))
 
@@ -1803,6 +1847,8 @@ def main_gui(config):
         _reflect_setting(section, key)
         if section == "Telegram":
             _telegram_sync()
+        if section == "PushWake":
+            _options_push_wake_changed()
         if section == "Fishtank":
             roster_panel.refresh_fishtank_login()
         return value

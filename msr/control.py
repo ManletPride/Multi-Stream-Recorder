@@ -110,12 +110,26 @@ def _platform(key: str) -> str:
     return split_channel_key(key)[0]
 
 
+def _mapping_copy(mapping) -> dict:
+    """Copy a dict or Manager DictProxy in one call (O(1) RPC vs O(N) dict(proxy))."""
+    if mapping is None:
+        return {}
+    copy_fn = getattr(mapping, "copy", None)
+    if callable(copy_fn):
+        try:
+            return copy_fn()
+        except Exception:
+            pass
+    return dict(mapping)
+
+
 def _status_copy(recorder) -> dict:
     if recorder is None:
         return {}
     for _ in range(5):
         try:
-            return {k: dict(v) for k, v in dict(recorder.status_dict).items()}
+            raw = _mapping_copy(recorder.status_dict)
+            return {k: dict(v) for k, v in raw.items()}
         except RuntimeError:  # changed size while copying (another thread); try again
             time.sleep(0.01)
     return {}
@@ -368,6 +382,12 @@ def validate_setting(section, key, value) -> str:
             return normalize_setting(key, value)
         except SettingError as exc:
             raise ControlError(str(exc), "invalid") from None
+    if section == "PushWake" and key != "enabled":
+        from msr.push_wake import SettingError, normalize_setting
+        try:
+            return normalize_setting(key, value)
+        except SettingError as exc:
+            raise ControlError(str(exc), "invalid") from None
     if "\n" in value or "\r" in value:
         raise ControlError("A setting cannot contain a line break.", "invalid")
     return value
@@ -376,7 +396,7 @@ def validate_setting(section, key, value) -> str:
 def setting_applies(section, key) -> str:
     if (section, key) in LIVE_SETTINGS or (section, key) in NOW_SETTINGS:
         return "now"
-    if section == "Telegram":
+    if section in ("Telegram", "PushWake"):
         return "now"
     if section == "Control":
         return "restart"
@@ -513,6 +533,16 @@ class AppAdapter:
         if tw is not None:
             threading.Thread(target=tw.restart, daemon=True, name="twitch-push-restart").start()
 
+    def push_wake_changed(self) -> None:
+        """External push wake settings changed: a running session syncs its SSE listener."""
+        rec = self.recorder
+        pw = getattr(rec, "push_wake", None) if is_running_session(rec) else None
+        if pw is not None:
+            threading.Thread(target=pw.sync, daemon=True, name="push-wake-sync").start()
+        ytw = getattr(rec, "yt_websub", None) if is_running_session(rec) else None
+        if ytw is not None:
+            threading.Thread(target=ytw.sync, daemon=True, name="yt-websub-sync").start()
+
     _lanes_lock = threading.Lock()
 
     def lane(self, label):
@@ -609,6 +639,8 @@ class HeadlessApp(AppAdapter):
             uploads = getattr(self, "uploads", None)
             if uploads is not None:
                 uploads.sync()
+        elif section == "PushWake":
+            self.push_wake_changed()
 
     def mutate(self, fn):
         def work():
@@ -710,24 +742,27 @@ class HeadlessApp(AppAdapter):
 
 
 # ------------------------------------------------------------------ status
-def channel_rows(app) -> list:
+def channel_rows(app, *, statuses=None, presence=None) -> list:
     rec = app.recorder
-    statuses = _status_copy(rec)
+    if statuses is None:
+        statuses = _status_copy(rec)
     stopped = set(getattr(rec, "stopped_channels", ()) or ()) if rec is not None else set()
     runtime = {}
     try:
-        runtime = dict(rec.runtime) if rec is not None else {}
+        runtime = _mapping_copy(rec.runtime) if rec is not None else {}
     except Exception:
         pass
-    presence = {}
-    try:
-        store = app.presence or getattr(rec, "presence", None)
-        presence = store.snapshot() if store is not None else {}
-    except Exception:
-        pass
+    if presence is None:
+        presence = {}
+        try:
+            store = app.presence or getattr(rec, "presence", None)
+            presence = store.snapshot() if store is not None else {}
+        except Exception:
+            pass
+    records = list(app.records())
     rows = []
     seen = set()
-    for i, r in enumerate(app.records(), 1):
+    for i, r in enumerate(records, 1):
         key = r["name"]
         seen.add(key)
         rows.append(_row(i, key, r.get("enabled", True), statuses.get(key), key in stopped,
@@ -738,7 +773,7 @@ def channel_rows(app) -> list:
     from msr.agent_status import iso
     from msr.util import channel_watch_url
     tracker = app.tracker
-    by_key = {r["name"]: r for r in app.records()}
+    by_key = {r["name"]: r for r in records}
     for row in rows:
         key = row.pop("_key")
         saved = by_key.get(key) or {}
@@ -794,7 +829,7 @@ def _row(index, key, enabled_flag, st, stopped, push, presence):
     }
 
 
-def live_status(app) -> dict:
+def live_status(app, *, statuses=None, presence=None) -> dict:
     rec = app.recorder
     running = is_running_session(rec)
     storage_state = getattr(rec, "_storage_state", "ok") if running else None
@@ -805,7 +840,7 @@ def live_status(app) -> dict:
         pass
     cleaner = getattr(getattr(rec, "cleaner", None), "_thread", None)
     startup = getattr(rec, "_startup_cleanup_thread", None)
-    rows = channel_rows(app)
+    rows = channel_rows(app, statuses=statuses, presence=presence)
     out = {
         "protocol": PROTOCOL,
         "api_version": API_VERSION,
@@ -832,6 +867,22 @@ def live_status(app) -> dict:
             out["telegram"] = disk_status(app.config, app.data_dir)
     except Exception:
         logging.debug("telegram status", exc_info=True)
+    try:
+        pw = getattr(rec, "push_wake", None) if running else None
+        if pw is not None:
+            pw_info = pw.status()
+        else:
+            from msr.push_wake import config_status_snapshot
+            pw_info = config_status_snapshot(app.config)
+        ytw = getattr(rec, "yt_websub", None) if running else None
+        if ytw is not None:
+            pw_info["yt_websub"] = ytw.status()
+        else:
+            from msr.yt_websub import config_status_snapshot as yt_snapshot
+            pw_info["yt_websub"] = yt_snapshot(app.config, app.data_dir)
+        out["push_wake"] = pw_info
+    except Exception:
+        logging.debug("push_wake status", exc_info=True)
     tracker = app.tracker
     if tracker is not None:
         out["finished"] = tracker.recent_finished()
@@ -860,10 +911,13 @@ class StatusWriter(threading.Thread):
         self._poke.set()
 
     def feed(self):
-        """Keep the tracker current: status hook, a diff for direct status writes, presence, caches."""
+        """Keep the tracker current: status hook, a diff for direct status writes, presence, caches.
+
+        Returns ``(statuses, presence)`` snapshots so ``write_once`` can reuse them on the same tick.
+        """
         tracker = self.app.tracker
         if tracker is None:
-            return
+            return None, None
         rec = self.app.recorder
         if rec is not None:
             try:
@@ -878,13 +932,16 @@ class StatusWriter(threading.Thread):
             tracker.seen(key, st)
         if rec is not None and statuses:
             tracker.prune(set(statuses))
+        presence = None
         store = self.app.presence or getattr(rec, "presence", None)
         if store is not None:
             try:
-                tracker.seen_presence(store.snapshot())
+                presence = store.snapshot()
+                tracker.seen_presence(presence)
             except Exception:
-                pass
+                presence = None
         tracker.refresh(self.app)
+        return statuses, presence
 
     @staticmethod
     def _payload_signature(data):
@@ -902,8 +959,8 @@ class StatusWriter(threading.Thread):
             stripped["health"] = health
         return json.dumps(stripped, sort_keys=True, separators=(",", ":"))
 
-    def write_once(self, running=True, force=True):
-        data = live_status(self.app)
+    def write_once(self, running=True, force=True, *, statuses=None, presence=None):
+        data = live_status(self.app, statuses=statuses, presence=presence)
         data["app"]["running"] = running
         sig = self._payload_signature(data)
         now = time.monotonic()
@@ -921,8 +978,8 @@ class StatusWriter(threading.Thread):
                 rec = self.app.recorder
                 if self.app.mode == "headless" and is_running_session(rec):
                     rec.update_status_from_queue()
-                self.feed()
-                self.write_once(force=poked)
+                statuses, presence = self.feed()
+                self.write_once(force=poked, statuses=statuses, presence=presence)
             except Exception as e:
                 if time.time() - self._last_error > 300:
                     self._last_error = time.time()

@@ -42,7 +42,10 @@ from msr.platforms import (
     check_stream_rumble_html,
     check_stream_streamlink,
     check_stream_ytdlp,
+    check_tiktok_api_live,
     check_tiktok_live_webcast,
+    check_youtube_live_html,
+    youtube_scheduled_poll_delay,
 )
 from msr.util import (
     find_cookies_file,
@@ -129,7 +132,7 @@ class _ChannelSlot:
         "key", "platform", "username", "url",
         "next_due", "error_sleep", "consecutive_errors",
         "in_flight", "paused", "manual", "last_status",
-        "push_retries",
+        "push_retries", "scheduled_start", "scheduled_upcoming",
     )
 
     def __init__(self, key: str, platform: str, username: str, url: str, next_due: float, poll_base: float):
@@ -145,6 +148,8 @@ class _ChannelSlot:
         self.manual = False
         self.last_status = None
         self.push_retries: list[float] = []
+        self.scheduled_start: float | None = None
+        self.scheduled_upcoming: bool = False
 
 
 class PollCoordinator:
@@ -161,8 +166,11 @@ class PollCoordinator:
         data_dir: str | None = None,
         max_workers: int = DEFAULT_MAX_WORKERS,
         clock=time.monotonic,
+        wall_clock=time.time,
         helix_streams=None,
         kick_http=None,
+        youtube_http=None,
+        tiktok_http=None,
     ):
         self.config = config
         self.runtime = runtime
@@ -175,8 +183,11 @@ class PollCoordinator:
         self.data_dir = data_dir
         self._max_workers = max(1, int(max_workers))
         self._clock = clock
+        self._wall_clock = wall_clock
         self._helix_streams = helix_streams or _tw.get_live_streams
         self._kick_http = kick_http or _presence.fetch_kick_channel
+        self._youtube_http = youtube_http or check_youtube_live_html
+        self._tiktok_http = tiktok_http or check_tiktok_api_live
 
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -348,6 +359,8 @@ class PollCoordinator:
                 slot.consecutive_errors = 0
                 slot.error_sleep = poll_base
                 slot.push_retries.clear()
+                slot.scheduled_start = None
+                slot.scheduled_upcoming = False
                 if immediate:
                     slot.next_due = now
         self._wake.set()
@@ -361,6 +374,8 @@ class PollCoordinator:
                 slot.paused = True
                 slot.manual = False
                 slot.push_retries.clear()
+                slot.scheduled_start = None
+                slot.scheduled_upcoming = False
 
     def resume_channel(self, channel_key: str, *, delay: float | None = None) -> None:
         """Resume idle polling after a live worker exited cleanly."""
@@ -375,6 +390,8 @@ class PollCoordinator:
             slot.consecutive_errors = 0
             slot.error_sleep = poll_base
             slot.push_retries.clear()
+            slot.scheduled_start = None
+            slot.scheduled_upcoming = False
             if delay is None:
                 push = self._push_active(slot)
                 eff = max(poll_base, PUSH_POLL_FLOOR_S) if push else poll_base
@@ -469,7 +486,7 @@ class PollCoordinator:
             wait_s = self.step_once()
             if self._stop.is_set():
                 break
-            self._wake.wait(timeout=max(0.05, min(wait_s, 1.0)))
+            self._wake.wait(timeout=max(0.05, min(wait_s, 30.0)))
             self._wake.clear()
 
     def step_once(self) -> float:
@@ -512,7 +529,7 @@ class PollCoordinator:
                 self._run_single_check(slot)
 
         if next_due is None:
-            return 1.0
+            return 5.0
         return max(0.05, next_due - self._clock())
 
     # ── Platform check implementations ──────────────────────────────────────
@@ -609,6 +626,107 @@ class PollCoordinator:
             self._update_presence(slot.key, bool(is_live), None, None, source="poll")
         return bool(is_live), title, error
 
+    def _check_youtube_lightweight(self, slot: _ChannelSlot, logger, timeout: int, cookies_file: str | None):
+        """Use 1-request YouTube HTML probe before falling back to ``yt-dlp``.
+
+        Also tracks scheduled broadcasts (``is_upcoming`` + ``scheduled_start``)
+        so ``_finish_check`` uses schedule-aware countdown polling instead of
+        error backoff.
+        """
+        try:
+            probe = self._youtube_http(
+                slot.url, cookies_file=cookies_file, logger=logger, timeout=min(timeout, 15),
+            )
+        except TypeError:
+            probe = self._youtube_http(slot.url)
+        except Exception:
+            probe = None
+
+        if isinstance(probe, dict):
+            state = probe.get("state")
+            if state == "live":
+                with self._lock:
+                    slot.scheduled_start = None
+                    slot.scheduled_upcoming = False
+                self._update_presence(slot.key, True, None, probe.get("started_at"), source="poll")
+                return True, probe.get("title"), None, None
+            if state == "upcoming":
+                with self._lock:
+                    slot.scheduled_start = probe.get("scheduled_start")
+                    slot.scheduled_upcoming = True
+                self._update_presence(slot.key, False, None, None, source="poll")
+                return False, probe.get("title"), None, None
+            if state == "offline":
+                with self._lock:
+                    slot.scheduled_start = None
+                    slot.scheduled_upcoming = False
+                self._update_presence(slot.key, False, None, None, source="poll")
+                return False, None, None, None
+            if probe.get("rate_limited"):
+                return False, None, "YouTube rate limited (HTTP 429)", None
+
+        # Fallback: members-only / login-required / consent / unexpected markup.
+        yt_info = {}
+        is_live, title, err, _, _, _ = check_stream_ytdlp(
+            slot.url, logger, timeout, cookies_file, info=yt_info,
+        )
+        if is_live:
+            with self._lock:
+                slot.scheduled_start = None
+                slot.scheduled_upcoming = False
+            self._update_presence(slot.key, True, None, None, source="poll")
+            return True, title, None, None
+        if err is None and yt_info.get("live_status") == "is_upcoming":
+            with self._lock:
+                slot.scheduled_start = yt_info.get("release_timestamp")
+                slot.scheduled_upcoming = True
+            self._update_presence(slot.key, False, None, None, source="poll")
+            return False, title, None, None
+        if err is None:
+            with self._lock:
+                slot.scheduled_start = None
+                slot.scheduled_upcoming = False
+            self._update_presence(slot.key, False, None, None, source="poll")
+        return False, title, err, None
+
+    def _check_tiktok_lightweight(self, slot: _ChannelSlot, logger, timeout: int, cookies_file: str | None):
+        """Check TikTok ``/api-live/user/room/`` first; fall back to yt-dlp/webcast only if inconclusive."""
+        try:
+            probe = self._tiktok_http(
+                slot.username, cookies_file=cookies_file, logger=logger, timeout=min(timeout, 15),
+            )
+        except TypeError:
+            probe = self._tiktok_http(slot.username)
+        except Exception:
+            probe = None
+
+        if isinstance(probe, dict):
+            state = probe.get("state")
+            if state == "live":
+                self._update_presence(slot.key, True, None, None, source="poll")
+                return True, probe.get("title"), None, None
+            if state == "offline":
+                self._update_presence(slot.key, False, None, None, source="poll")
+                return False, None, None, None
+            if state == "rate_limited":
+                return False, None, probe.get("error") or "TikTok rate limited (HTTP 429)", None
+
+        # Inconclusive (captcha/WAF/network/unexpected JSON) -> existing yt-dlp + cooldown webcast fallback.
+        is_live, title, err, _, _, _ = check_stream_ytdlp(slot.url, logger, timeout, cookies_file)
+        if not is_live:
+            now = self._clock()
+            last_wc = self._tiktok_webcast_last.get(slot.key)
+            # Always run webcast fallback on first check, manual check, yt-dlp error,
+            # or once the cooldown has elapsed; skip on back-to-back clean offline polls.
+            if err or last_wc is None or (now - last_wc) >= TIKTOK_WEBCAST_COOLDOWN_S:
+                self._tiktok_webcast_last[slot.key] = now
+                wc_live, _, wc_title, _wc_err = check_tiktok_live_webcast(
+                    slot.username, cookies_file, logger, timeout,
+                )
+                if wc_live:
+                    return True, wc_title or title, None, None
+        return bool(is_live), title, err, None
+
     def _check_one(self, slot: _ChannelSlot) -> tuple[bool, str | None, str | None, str | None]:
         """Run one platform check. Returns ``(is_live, title, error, extra_detail)``."""
         logger = _ChannelLogger(slot.key)
@@ -627,22 +745,12 @@ class PollCoordinator:
             return bool(is_live), title, err, None
 
         if plat == "tiktok":
-            is_live, title, err, _, _, _ = check_stream_ytdlp(slot.url, logger, timeout, cookies_file)
-            if not is_live:
-                now = self._clock()
-                last_wc = self._tiktok_webcast_last.get(slot.key)
-                # Always run webcast fallback on first check, manual check, yt-dlp error,
-                # or once the cooldown has elapsed; skip on back-to-back clean offline polls.
-                if err or last_wc is None or (now - last_wc) >= TIKTOK_WEBCAST_COOLDOWN_S:
-                    self._tiktok_webcast_last[slot.key] = now
-                    wc_live, _, wc_title, _wc_err = check_tiktok_live_webcast(
-                        slot.username, cookies_file, logger, timeout,
-                    )
-                    if wc_live:
-                        return True, wc_title or title, None, None
-            return bool(is_live), title, err, None
+            return self._check_tiktok_lightweight(slot, logger, timeout, cookies_file)
 
-        if plat in ("youtube", "custom"):
+        if plat == "youtube":
+            return self._check_youtube_lightweight(slot, logger, timeout, cookies_file)
+
+        if plat == "custom":
             is_live, title, err, _, _, _ = check_stream_ytdlp(slot.url, logger, timeout, cookies_file)
             return bool(is_live), title, err, None
 
@@ -742,6 +850,8 @@ class PollCoordinator:
                 slot.consecutive_errors = 0
                 slot.error_sleep = poll_base
                 slot.push_retries.clear()
+                slot.scheduled_start = None
+                slot.scheduled_upcoming = False
             self._emit_status(slot.key, {
                 "status": "Recording", "detail": "starting",
                 "size": "", "time": "", "progress": 0,
@@ -759,10 +869,16 @@ class PollCoordinator:
         # Offline
         with self._lock:
             retry_wait = slot.push_retries.pop(0) if slot.push_retries else None
+            sched_upcoming = slot.scheduled_upcoming
+            sched_start = slot.scheduled_start
         push_active = self._push_active(slot)
         if retry_wait is not None:
             wait = retry_wait
             detail = f"push: live reported \u00b7 retrying in {int(wait)}s"
+        elif sched_upcoming:
+            wait, detail = youtube_scheduled_poll_delay(
+                sched_start, poll_base, jitter, now=self._wall_clock(),
+            )
         else:
             effective_base = max(poll_base, PUSH_POLL_FLOOR_S) if push_active else poll_base
             wait = jittered_sleep(effective_base, jitter)

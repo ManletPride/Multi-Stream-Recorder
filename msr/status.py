@@ -189,7 +189,13 @@ def library_snapshot(parser, streams: str, channels_path: str) -> dict:
     return library.to_dict(stats)
 
 
-def build_status(config_path: str = "config.ini", tools: dict | None = None, library: bool = False) -> dict:
+def build_status(
+    config_path: str = "config.ini",
+    tools: dict | None = None,
+    library: bool = False,
+    *,
+    check_running: bool = True,
+) -> dict:
     """The whole snapshot as a JSON-able dict. Paths in config.ini are resolved from the
     current directory (the data dir) exactly like the app does. `library=True` adds a
     "library" section (the slow, opt-in part)."""
@@ -231,7 +237,7 @@ def build_status(config_path: str = "config.ini", tools: dict | None = None, lib
     snapshot = {
         "app": {"name": "Multi-Stream Recorder", "version": __version__},
         "system": {"python": platform.python_version(), "os": sys.platform},
-        "running": is_running(streams),
+        "running": is_running(streams) if check_running else None,
         "config": {
             "file": os.path.basename(config_path),
             "found": present,
